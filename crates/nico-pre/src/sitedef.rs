@@ -253,7 +253,7 @@ pub(crate) struct SiteController {
     #[serde(default)]
     pub(crate) tor_peers: Option<Vec<BgpPeer>>,
     /// SSH to the control-plane DPU's OS, for the fabric checks that read FRR and
-    /// LLDP on it. Without it those checks run only from media on the controller.
+    /// LLDP on it. Without it those checks report that DPU as deferred.
     #[serde(default)]
     pub(crate) dpu_ssh: Option<SshTarget>,
     /// The ToR each uplink is cabled to, as LLDP should report it.

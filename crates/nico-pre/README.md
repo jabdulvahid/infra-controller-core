@@ -229,6 +229,16 @@ nico-pre fabric --site-def site.yaml --scope pre-dpu    # MTU, DNS and NTP on th
 - A check that runs from this host needs its tool here, as on a probe host: `dig` for DNS,
   `python3` for NTP and `ping` for the MTU.
 
+The checks that read a control-plane DPU (`fabric.default-route`, `fabric.bgp.sessions`,
+`fabric.bgp.leaf-password`, `fabric.evpn.peering`, `fabric.evpn.route-targets`,
+`fabric.bmc-segments.routes` and `fabric.uplinks.lldp`) are outside both scopes: they need the DPU on
+the fabric. `fabric.bmc-segments.gateway` and `fabric.vip.return-path` read each site controller over
+SSH to its `hostName`; they need no probe host and nothing placed in a segment. They read the
+DPU's OS over `siteControllers[].dpuSsh`, as a user that can `sudo` `crictl` (FRR runs in the
+`doca-hbn` container) and `lldpcli`, and a controller without `dpuSsh` is reported as deferred, not
+passed. With `no DPU` the FRR checks skip, since MetalLB peers with the ToRs, and the LLDP check
+reads the controller itself over its `hostName`.
+
 ## Writing a check
 
 A checklist is a table in `src/checklists/<name>.rs`; each entry is one check, one entry of the
