@@ -28,6 +28,8 @@ mod leaf_password;
 mod lldp;
 mod mtu;
 mod ntp;
+mod pxe;
+mod registry_tls;
 mod return_path;
 mod route_targets;
 mod vantage;
@@ -628,7 +630,7 @@ pub(crate) const CHECKS: &[Check] = &[
                  file, a 404, a body cut after 40000 of 100000 bytes, a refused connection); the \
                  forms the captures lack (timeout, reset, stall, error only on the download, \
                  short body without an error, no length); the whole check over a stand-in `ssh`.",
-        run: None,
+        run: Some(pxe::run),
     },
     Check {
         id: "fabric.dhcp.relay",
@@ -677,7 +679,7 @@ pub(crate) const CHECKS: &[Check] = &[
                  refused, an unresolvable name, a port without TLS); the script run here with a \
                  stand-in `curl` to prove the CA arrives on stdin and the file is removed; the \
                  whole check over a stand-in `ssh`.",
-        run: None,
+        run: Some(registry_tls::run),
     },
 ];
 
