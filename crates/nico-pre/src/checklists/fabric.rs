@@ -17,6 +17,7 @@
 
 //! `nico-pre-fabric`: the fabric from a site controller and its DPU, against the datacenter worksheet.
 
+mod bfb_registry;
 mod bgp_sessions;
 mod bmc_gateway;
 mod bmc_routes;
@@ -717,23 +718,41 @@ pub(crate) const CHECKS: &[Check] = &[
     Check {
         id: "fabric.dpf.bfb-registry",
         expected: "with DPF installed, the DPU's BMC and the DPU reach the BFB registry over HTTP",
-        detail: "Reads: with `dpf` `Install`, on a site controller over SSH, the `bfb-registry` \
-                 Service of `dpf-operator-system` (its NodePort) and the controller node address \
-                 DPF builds the BFB URL from: the DPF provisioning controller, with NICo's setup \
-                 (a Redfish install and no load-balancer address), has the DPU's BMC download the \
-                 BFB and `bf.cfg` over plain HTTP from `http://<node address>:<NodePort>/bfb/`, \
-                 and the DPU then installs its `dpu-agent` package from the same address under \
-                 `/deb/`. `GET /bfb/` from `hosts.bmcProbeHost` and `GET /deb/` from \
-                 `hosts.probeHosts.admin`.\n\
-                 Pass: both answer 200 from their vantage point.\n\
-                 Fail: no connection (refused, no route, timed out) or another status; observed \
-                 names the vantage point, the address and the stage reached; fix: the route from \
-                 that segment to the controller node, or a firewall closing the NodePort range.\n\
-                 Skip: when `dpf` is not `Install`; a run without `--scope dpf-installed` \
-                 (before phase 5b there is no `bfb-registry`); no probe host for a vantage point, \
-                 listed as deferred.\n\
-                 Test: not written yet.",
-        run: None,
+        detail: "Reads: with `dpf` `Install`, the registry's address as the DPF provisioning \
+                 controller builds it: with NICo's setup (a Redfish install and no load-balancer \
+                 address) `http://<host IP of the `bfb-registry` Pod's node>:<NodePort of the \
+                 `bfb-registry` Service>`, or the `registry.loadBalancerAddress` of the \
+                 `DPFOperatorConfig` when it sets one. Three `kubectl` reads over SSH on the first \
+                 site controller that can list the `DPFOperatorConfig` (its user needs a \
+                 kubeconfig), in `dpf-operator-system`. The DPF controller has the DPU's BMC \
+                 download the BFB and `bf.cfg` over plain HTTP from that address, and the DPU \
+                 install its `dpu-agent` package from it under `/deb/`; `GET <address>/deb/Packages`, \
+                 the file `apt` reads, from `hosts.bmcProbeHost` and from \
+                 `hosts.probeHosts.admin` with `curl` (5 seconds to connect, 15 in all). The BFB \
+                 itself is not fetched: it exists only once Core has created the `BFB` object.\n\
+                 Pass: both answer 200; observed `2 vantage points fetch \
+                 http://10.10.60.11:30755/deb/Packages (200); address read from sc1`.\n\
+                 Warn: an answer other than 200 (another service may hold the address); fix: \
+                 confirm the address is the registry's.\n\
+                 Fail: no connection from a vantage point (refused or unreachable, timed out, \
+                 the name did not resolve; observed names the vantage point, curl's message and \
+                 the address); or no registry: the `bfb-registry` Service has no NodePort, or its \
+                 Pod no host IP, or the load balancer address is not a plain `http://` address; \
+                 fix: the route from that segment to the controller node (or load balancer), a \
+                 firewall closing the NodePort range (30000-32767 by default), or the DPF \
+                 provisioning controller's pods.\n\
+                 Skip: when `dpf` is not `Install`; no vantage point stated, a segment without one \
+                 listed as deferred. Run without `--scope dpf-installed` it is deferred (before \
+                 `setup.sh` phase 5b there is no registry). No site controller that can run \
+                 `kubectl`, or a probe host without `curl`, is an error, not a pass.\n\
+                 Test: `curl` 8.14 output captured against a local HTTP server (200, 404, \
+                 refused, timed out, a name that does not resolve); `kubectl`'s reads written by \
+                 hand, since no DPF cluster was available to capture them (the read script run \
+                 here with a stand-in `kubectl`); the address from the cluster in each case \
+                 (NodePort and host, an IPv6 node, a load balancer, no Service, no NodePort, no \
+                 Pod, shell syntax refused); the whole check over a stand-in `ssh`, including a \
+                 controller without `kubectl` passed over for the next.",
+        run: Some(bfb_registry::run),
     },
     Check {
         id: "fabric.dpf.cluster-vip",
@@ -898,11 +917,13 @@ mod tests {
                 rows[0].fix
             );
 
-            // In the scope the two run (not written yet, so they say so) and the rest is
-            // deferred, naming the scope.
-            let rows = with_test_scope(Some(Scope::DpfInstalled), || run(ctx, &[], &skip));
-            assert_eq!(ids(&rows), staged);
-            assert!(rows.iter().all(|r| r.observed == "not implemented yet"));
+            // In the scope the two run: `fabric.dpf.cluster-vip` is not written yet, so it says
+            // so; `fabric.dpf.bfb-registry` is skipped by name so it runs no process here.
+            let mut skip_registry = skip;
+            skip_registry.push("fabric.dpf.bfb-registry".to_string());
+            let rows = with_test_scope(Some(Scope::DpfInstalled), || run(ctx, &[], &skip_registry));
+            assert_eq!(ids(&rows), ["fabric.dpf.cluster-vip"]);
+            assert_eq!(rows[0].observed, "not implemented yet");
         });
     }
 }

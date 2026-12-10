@@ -179,7 +179,7 @@ enum Verdict {
     Fail { stage: Stage, why: String },
 }
 
-fn curl_reason(status: i32) -> String {
+pub(super) fn curl_reason(status: i32) -> String {
     match status {
         6 => "the name did not resolve".to_string(),
         7 => "connection refused or the host is unreachable".to_string(),
