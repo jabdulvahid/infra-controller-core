@@ -404,11 +404,15 @@ pub(crate) const CHECKS: &[Check] = &[
         detail: "Reads: `network.nameServer` as the resolver; `site.apiHostname` and \
                  `network.serviceVips.api`; with the decision `External DNS`, the `.forge` \
                  names NICo's services answer to (the list `config.helm-prereqs.rules` checks \
-                 the built-in unbound for) and the VIPs `serviceVips` gives each; with `dpf` \
+                 the built-in unbound for) and the VIPs `serviceVips` gives each (the NTP names may point at the site's own servers, \
+                 and `carbide-static-pxe.forge`, Scout's stock fallback, only has to resolve if the \
+                 site uses it: a mismatch or a missing record there is a warning); with `dpf` \
                  `Install`, the host of `hosts.registryHost.url` when it is a name, and the hosts of \
                  the DPF helm repositories (`NICO_DPF_HELM_REPO_CARBIDE`, `_OCI`, `_HTTPS`, \
                  setup.sh's default where one is unset or empty) and of `NICO_DPF_IMAGE_REPO` \
-                 (default `nvcr.io/nvidia/doca/dpf-system`), each once, none for an address, \
+                 (default `nvcr.io/nvidia/doca/dpf-system`), each once (a name only a default \
+                 gives is a warning when it does not resolve, since a site that mirrors its \
+                 charts and images never uses it; one the setup states is a failure), none for an address, \
                  a value that comes from a source, or text that is not a DNS name (it reaches \
                  a shell command, so only a name does, and it is quoted). One `dig` \
                  script over SSH on `hosts.probeHosts.admin` (which stands for the DPU network \
@@ -420,11 +424,14 @@ pub(crate) const CHECKS: &[Check] = &[
                  Pass: every lookup answers the expected record; observed `2 vantage points, 4 \
                  lookups through 10.10.0.11 ok; api.site1.dc1.example.net -> 10.10.126.208`.\n\
                  Warn: the reverse lookup of the API VIP has no PTR record, or only a CNAME that \
-                 leads to none; fix: add it to the reverse zone.\n\
+                 leads to none; fix: add it to the reverse zone. Also a `.forge` NTP name that \
+                 answers other addresses than the planned VIPs, and a lookup of a name the site \
+                 may not use (the static-asset fallback, a repository only a default names) that \
+                 fails; fix: confirm the site uses that name, or ignore the warning.\n\
                  Fail: NXDOMAIN, SERVFAIL, REFUSED, no answer from the resolver (after two \
                  tries), an answer with no records or with no address (a CNAME that leads \
                  nowhere), or `apiHostname` (or a `.forge` name) resolving to other addresses \
-                 than the plan; observed names the query, the vantage point and both the \
+                 than the plan (not the NTP names or the static-asset fallback); observed names the query, the vantage point and both the \
                  answer and the expectation; fix: the records of the resolver.\n\
                  Skip: when no probe host is stated. The `.forge` lookups are left out with the \
                  built-in unbound, whose records do not exist before `setup.sh`; a segment \

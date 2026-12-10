@@ -72,14 +72,28 @@ pub(super) fn run(ctx: &Ctx) -> eyre::Result<Outcome> {
 struct Scope {
     external_dns: bool,
     dpf: bool,
-    /// With DPF, the names of the helm and image repositories the setup states.
-    repos: Vec<String>,
+    /// With DPF, the names of the helm and image repositories the setup states or leaves to
+    /// setup.sh's defaults.
+    repos: Vec<Repo>,
+}
+
+/// A host the DPF installation pulls from, and whether the setup states it.
+#[derive(Debug, Clone, PartialEq)]
+struct Repo {
+    name: String,
+    /// False when the name is only setup.sh's default for a variable the setup leaves unset: a
+    /// site that mirrors its charts and images never uses it.
+    stated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 enum Expect {
     /// The answer holds exactly these addresses.
     Exactly(BTreeSet<IpAddr>),
+    /// The name must resolve; the addresses planned for the bundled service are the likely
+    /// answer, and another is a warning: the site may point the name at servers of its own (the
+    /// NTP names, with a site NTP).
+    Site(BTreeSet<IpAddr>),
     /// Any address will do: the name only has to resolve.
     Resolves,
     /// The reverse lookup: any name; its absence is a warning.
@@ -96,6 +110,9 @@ struct Query {
     expect: Expect,
     /// Run only from the admin probe host (the DPU network).
     admin_only: bool,
+    /// A name the site may not use (Scout's stock static-PXE fallback, a default repository
+    /// nothing pulls from): a lookup that fails is a warning, not a failure.
+    lenient: bool,
 }
 
 /// The `.forge` names and the service VIP each answers to; the same list as
@@ -105,7 +122,7 @@ const FORGE_NAMES: [(&str, &str); 7] = [
     ("nico-api.forge", "api"),
     ("carbide-pxe.forge", "pxe"),
     ("nico-pxe.forge", "pxe"),
-    ("carbide-static-pxe.forge", "pxe"),
+    ("carbide-static-pxe.forge", "static"),
     ("carbide-ntp.forge", "ntp"),
     ("nico-ntp.forge", "ntp"),
 ];
@@ -156,31 +173,34 @@ fn registry_name(sd: &SiteDef) -> Option<String> {
 /// each helm repository (`NICO_DPF_HELM_REPO_*`, or setup.sh's default when the variable is
 /// unset) and the image repository `NICO_DPF_IMAGE_REPO`. A variable whose value comes from a
 /// source or an expression is not read here, and a repository given as an address has nothing to
-/// resolve. Each name once, in the order stated.
-fn dpf_repo_names(ctx: &Ctx) -> Vec<String> {
+/// resolve. Each name once, in the order stated; one the setup states by any variable is
+/// `stated`, one only a default gives is not.
+fn dpf_repo_names(ctx: &Ctx) -> Vec<Repo> {
     let setup = &ctx.sd.setup;
     let cmd = SetupCommand::parse(setup);
-    let mut urls: Vec<&str> = Vec::new();
+    let mut urls: Vec<(&str, bool)> = Vec::new();
     for (var, default) in DPF_HELM_REPO_DEFAULTS {
         // setup.sh reads `${VAR:-default}`: an empty value is the default too.
         match cmd.variable(var, setup) {
-            Resolved::Plain(v) if !v.is_empty() => urls.push(v),
-            Resolved::Plain(_) | Resolved::Absent => urls.push(default),
+            Resolved::Plain(v) if !v.is_empty() => urls.push((v, true)),
+            Resolved::Plain(_) | Resolved::Absent => urls.push((default, false)),
             _ => {}
         }
     }
     match cmd.variable("NICO_DPF_IMAGE_REPO", setup) {
-        Resolved::Plain(v) if !v.is_empty() => urls.push(v),
-        Resolved::Plain(_) | Resolved::Absent => urls.push(DPF_IMAGE_REPO_DEFAULT),
+        Resolved::Plain(v) if !v.is_empty() => urls.push((v, true)),
+        Resolved::Plain(_) | Resolved::Absent => urls.push((DPF_IMAGE_REPO_DEFAULT, false)),
         _ => {}
     }
-    let mut names: Vec<String> = Vec::new();
-    for name in urls.into_iter().filter_map(host_name) {
-        if !names.contains(&name) {
-            names.push(name);
+    let mut repos: Vec<Repo> = Vec::new();
+    for (url, stated) in urls {
+        let Some(name) = host_name(url) else { continue };
+        match repos.iter_mut().find(|r| r.name == name) {
+            Some(known) => known.stated |= stated,
+            None => repos.push(Repo { name, stated }),
         }
     }
-    names
+    repos
 }
 
 fn queries(sd: &SiteDef, scope: &Scope) -> Vec<Query> {
@@ -192,6 +212,7 @@ fn queries(sd: &SiteDef, scope: &Scope) -> Vec<Query> {
             reverse: false,
             expect: Expect::Exactly(BTreeSet::from([api])),
             admin_only: false,
+            lenient: false,
         },
         Query {
             label: format!("reverse {api}"),
@@ -199,33 +220,54 @@ fn queries(sd: &SiteDef, scope: &Scope) -> Vec<Query> {
             reverse: true,
             expect: Expect::Ptr,
             admin_only: false,
+            lenient: false,
         },
     ];
     if scope.external_dns {
         for (name, vip) in FORGE_NAMES {
+            // The static-asset name is Scout's stock fallback: a site with a separate asset
+            // server, or none, does not use it, so it only has to resolve, if the site uses
+            // it. The NTP names may point at the site's own NTP servers.
+            let (expect, lenient) = match vip {
+                "static" => (Expect::Resolves, true),
+                "ntp" => (Expect::Site(addresses(sd, vip)), false),
+                _ => (Expect::Exactly(addresses(sd, vip)), false),
+            };
             out.push(Query {
                 label: name.to_string(),
                 subject: name.to_string(),
                 reverse: false,
-                expect: Expect::Exactly(addresses(sd, vip)),
+                expect,
                 admin_only: false,
+                lenient,
             });
         }
     }
     if scope.dpf {
         let registry = registry_name(sd);
-        let repos = scope.repos.iter().filter(|r| Some(*r) != registry.as_ref());
+        let repos = scope
+            .repos
+            .iter()
+            .filter(|r| Some(&r.name) != registry.as_ref());
         let named = registry
             .iter()
-            .map(|n| (format!("registry {n}"), n.clone()))
-            .chain(repos.map(|n| (format!("DPF repository {n}"), n.clone())));
-        for (label, subject) in named {
+            .map(|n| (format!("registry {n}"), n.clone(), false))
+            .chain(repos.map(|r| {
+                let note = if r.stated { "" } else { " (setup.sh default)" };
+                (
+                    format!("DPF repository {}{note}", r.name),
+                    r.name.clone(),
+                    !r.stated,
+                )
+            }));
+        for (label, subject, lenient) in named {
             out.push(Query {
                 label,
                 subject,
                 reverse: false,
                 expect: Expect::Resolves,
                 admin_only: true,
+                lenient,
             });
         }
     }
@@ -366,6 +408,17 @@ enum Verdict {
 }
 
 fn judge(q: &Query, reply: &Reply) -> Verdict {
+    match (judge_reply(q, reply), reply) {
+        // A name the site may not use: what the resolver answered is a warning. No answer at
+        // all, or no `dig`, is the vantage point's, and stays a failure.
+        (Verdict::Fail(why), Reply::Got { .. }) if q.lenient => Verdict::Warn(format!(
+            "{why}; ignore it if the site does not use this name"
+        )),
+        (verdict, _) => verdict,
+    }
+}
+
+fn judge_reply(q: &Query, reply: &Reply) -> Verdict {
     let (status, data, kinds) = match reply {
         Reply::Got {
             status,
@@ -396,7 +449,7 @@ fn judge(q: &Query, reply: &Reply) -> Verdict {
             Verdict::Fail(format!("answers {} but no address", data.join(", ")))
         }
         Expect::Resolves => Verdict::Ok(data.join(", ")),
-        Expect::Exactly(want) => {
+        Expect::Exactly(want) | Expect::Site(want) => {
             let got: BTreeSet<IpAddr> = data.iter().filter_map(|d| d.parse().ok()).collect();
             if &got == want {
                 Verdict::Ok(data.join(", "))
@@ -407,7 +460,15 @@ fn judge(q: &Query, reply: &Reply) -> Verdict {
                         .collect::<Vec<_>>()
                         .join(", ")
                 };
-                Verdict::Fail(format!("answers {}, expected {}", list(&got), list(want)))
+                if matches!(q.expect, Expect::Site(_)) {
+                    Verdict::Warn(format!(
+                        "answers {}, the planned VIPs are {}; fine if the site points it at servers of its own",
+                        list(&got),
+                        list(want)
+                    ))
+                } else {
+                    Verdict::Fail(format!("answers {}, expected {}", list(&got), list(want)))
+                }
             }
         }
     }
@@ -425,6 +486,7 @@ fn check(sd: &SiteDef, scope: &Scope, runner: &Runner) -> eyre::Result<Outcome> 
     let resolver = sd.network.name_server;
     let mut fails = Vec::new();
     let mut warns = Vec::new();
+    let mut fixes: Vec<&str> = Vec::new();
     let mut unreached = Vec::new();
     let mut lookups = 0;
     let mut api = String::new();
@@ -479,6 +541,14 @@ fn check(sd: &SiteDef, scope: &Scope, runner: &Runner) -> eyre::Result<Outcome> 
                 Verdict::Ok(_) => {}
                 Verdict::Warn(why) => {
                     warns.push(format!("{} from {}: {why}", q.label, v.name));
+                    let fix = if q.reverse {
+                        "add the PTR record for the API VIP to the reverse zone"
+                    } else {
+                        "if the site uses that name, add or correct its record; otherwise ignore the warning"
+                    };
+                    if !fixes.contains(&fix) {
+                        fixes.push(fix);
+                    }
                 }
                 Verdict::Fail(why) => {
                     fails.push(format!("{} from {}: {why}", q.label, v.name));
@@ -506,7 +576,7 @@ fn check(sd: &SiteDef, scope: &Scope, runner: &Runner) -> eyre::Result<Outcome> 
     if !warns.is_empty() {
         return Ok(Outcome::Warn {
             observed: format!("{}{note}", warns.join("; ")),
-            fix: "add the PTR record for the API VIP to the reverse zone".to_string(),
+            fix: fixes.join("; "),
         });
     }
     Ok(Outcome::Pass(format!(
@@ -584,6 +654,7 @@ mod tests {
             reverse: false,
             expect,
             admin_only: false,
+            lenient: false,
         }
     }
 
@@ -749,15 +820,24 @@ mod tests {
                 .iter()
                 .find(|q| q.label == "nico-ntp.forge")
                 .unwrap();
+            // The NTP names may point at the site's own servers: a warning, not a failure.
             assert_eq!(
                 ntp.expect,
-                Expect::Exactly(set(&["10.10.126.199", "10.10.126.200", "10.10.126.201"]))
+                Expect::Site(set(&["10.10.126.199", "10.10.126.200", "10.10.126.201"]))
             );
+            assert!(!ntp.lenient);
             let pxe = external
                 .iter()
                 .find(|q| q.label == "carbide-static-pxe.forge")
                 .unwrap();
-            assert_eq!(pxe.expect, Expect::Exactly(set(&["10.10.126.197"])));
+            // Scout's stock static-asset fallback may be unused: it only has to resolve, and a
+            // lookup that fails is a warning.
+            assert!(pxe.expect == Expect::Resolves && pxe.lenient);
+            let pxe = external
+                .iter()
+                .find(|q| q.label == "carbide-pxe.forge")
+                .unwrap();
+            assert!(pxe.expect == Expect::Exactly(set(&["10.10.126.197"])) && !pxe.lenient);
             let dpf = queries(
                 sd,
                 &Scope {
@@ -771,11 +851,14 @@ mod tests {
             assert!(registry.admin_only && registry.expect == Expect::Resolves);
             // The repositories come after the registry, each once, and not the registry again.
             let repos = [
-                "registry.site1.dc1.example.net",
-                "nvcr.io",
-                "helm.ngc.nvidia.com",
+                ("registry.site1.dc1.example.net", true),
+                ("nvcr.io", false),
+                ("helm.ngc.nvidia.com", true),
             ]
-            .map(String::from)
+            .map(|(name, stated)| Repo {
+                name: name.to_string(),
+                stated,
+            })
             .to_vec();
             let dpf = queries(
                 sd,
@@ -790,7 +873,7 @@ mod tests {
                 labels,
                 [
                     "registry registry.site1.dc1.example.net",
-                    "DPF repository nvcr.io",
+                    "DPF repository nvcr.io (setup.sh default)",
                     "DPF repository helm.ngc.nvidia.com"
                 ]
             );
@@ -799,6 +882,10 @@ mod tests {
                     .skip(2)
                     .all(|q| q.admin_only && q.expect == Expect::Resolves)
             );
+            // Only a name the setup leaves to setup.sh's default may go unused; the registry
+            // and a repository the setup states are the site's own.
+            let lenient: Vec<bool> = dpf.iter().skip(2).map(|q| q.lenient).collect();
+            assert_eq!(lenient, [false, true, false]);
             // A registry given as an address has nothing to resolve.
             assert_eq!(
                 registry_name(sd),
@@ -822,6 +909,16 @@ mod tests {
             .with_ctx(|ctx| assert_eq!(registry_name(ctx.sd), Some("reg.example.net".to_string())));
     }
 
+    /// The repository names the setup gives, with whether each is stated.
+    fn assert_repos(ctx: &Ctx, want: &[(&str, bool)], why: &str) {
+        let got: Vec<(String, bool)> = dpf_repo_names(ctx)
+            .into_iter()
+            .map(|r| (r.name, r.stated))
+            .collect();
+        let want: Vec<(String, bool)> = want.iter().map(|(n, s)| (n.to_string(), *s)).collect();
+        assert_eq!(got, want, "{why}");
+    }
+
     /// The repository names come from the helm variables (setup.sh's default where unset) and
     /// `NICO_DPF_IMAGE_REPO`: each host once, none for an address, none for a value this tool
     /// cannot read.
@@ -830,13 +927,14 @@ mod tests {
         let example = Example::new();
         // The example sets one helm repository, on the registry; the other two are defaults.
         example.with_ctx(|ctx| {
-            assert_eq!(
-                dpf_repo_names(ctx),
-                [
-                    "registry.site1.dc1.example.net",
-                    "nvcr.io",
-                    "helm.ngc.nvidia.com"
-                ]
+            assert_repos(
+                ctx,
+                &[
+                    ("registry.site1.dc1.example.net", true),
+                    ("nvcr.io", false),
+                    ("helm.ngc.nvidia.com", false),
+                ],
+                "the example",
             );
         });
         let from =
@@ -846,27 +944,36 @@ mod tests {
             // setup.sh's default (`${VAR:-default}`), and an unset image repository is too.
             (
                 "    NICO_DPF_HELM_REPO_CARBIDE: oci://10.10.250.30/nico-charts\n    NICO_DPF_IMAGE_REPO: images.site1.example.net/nico",
-                vec!["nvcr.io", "helm.ngc.nvidia.com", "images.site1.example.net"],
+                vec![
+                    ("nvcr.io", false),
+                    ("helm.ngc.nvidia.com", false),
+                    ("images.site1.example.net", true),
+                ],
             ),
             (
                 "    NICO_DPF_HELM_REPO_CARBIDE: { from: file, path: ./charts-repo }\n    NICO_DPF_HELM_REPO_OCI: \"\"",
-                vec!["nvcr.io", "helm.ngc.nvidia.com"],
+                vec![("nvcr.io", false), ("helm.ngc.nvidia.com", false)],
             ),
             (
                 "    NICO_DPF_HELM_REPO_CARBIDE: https://charts.example.net/a\n    NICO_DPF_HELM_REPO_OCI: charts.example.net/b\n    NICO_DPF_HELM_REPO_HTTPS: https://charts.example.net:8443",
                 // Every helm repository is on one host, and the image repository, unset, is
                 // setup.sh's default on NGC.
-                vec!["charts.example.net", "nvcr.io"],
+                vec![("charts.example.net", true), ("nvcr.io", false)],
+            ),
+            // A host the setup states by one variable and a default gives for another is stated.
+            (
+                "    NICO_DPF_HELM_REPO_CARBIDE: https://nvcr.io/a",
+                vec![("nvcr.io", true), ("helm.ngc.nvidia.com", false)],
             ),
             // An image repository the setup states replaces the default.
             (
                 "    NICO_DPF_HELM_REPO_CARBIDE: https://charts.example.net/a\n    NICO_DPF_HELM_REPO_OCI: charts.example.net/b\n    NICO_DPF_HELM_REPO_HTTPS: https://charts.example.net:8443\n    NICO_DPF_IMAGE_REPO: images.example.net/dpf",
-                vec!["charts.example.net", "images.example.net"],
+                vec![("charts.example.net", true), ("images.example.net", true)],
             ),
         ] {
             let example = Example::new();
             example.splice("site-def.yaml", from, to);
-            example.with_ctx(|ctx| assert_eq!(dpf_repo_names(ctx), want, "{to}"));
+            example.with_ctx(|ctx| assert_repos(ctx, &want, to));
         }
         assert_eq!(host_name("[fd00::30]:5000"), None);
         assert_eq!(
@@ -1149,6 +1256,146 @@ printf '\n@nico-pre-exit=0@\n' >&2"#
                 observed.contains("answers 10.10.126.208, fd00:10::99, expected 10.10.126.208"),
                 "{observed}"
             );
+        });
+    }
+
+    /// A name the site may not use is a warning, not a failure: Scout's stock static-asset
+    /// fallback, a repository only setup.sh's default names, and an NTP name pointed at the
+    /// site's own servers. What the site states, and a resolver that does not answer, still fail.
+    #[test]
+    fn a_name_the_site_may_not_use_is_a_warning() {
+        let site = |q: &Query, reply: Reply| match judge(q, &reply) {
+            Verdict::Ok(_) => "ok",
+            Verdict::Warn(_) => "warn",
+            Verdict::Fail(_) => "fail",
+        };
+        let ntp = query(Expect::Site(set(&["10.10.126.199"])));
+        assert_eq!(site(&ntp, got("NOERROR", &["10.10.126.199"])), "ok");
+        assert_eq!(site(&ntp, got("NOERROR", &["192.0.2.5"])), "warn");
+        assert_eq!(site(&ntp, got("NXDOMAIN", &[])), "fail");
+        assert_eq!(site(&ntp, got("NOERROR", &[])), "fail");
+        let Verdict::Warn(text) = judge(&ntp, &got("NOERROR", &["192.0.2.5"])) else {
+            panic!()
+        };
+        assert!(
+            text.contains("answers 192.0.2.5, the planned VIPs are 10.10.126.199"),
+            "{text}"
+        );
+
+        let optional = Query {
+            lenient: true,
+            ..query(Expect::Resolves)
+        };
+        assert_eq!(site(&optional, got("NOERROR", &["10.10.250.31"])), "ok");
+        assert_eq!(site(&optional, got("NXDOMAIN", &[])), "warn");
+        assert_eq!(site(&optional, got("NOERROR", &[])), "warn");
+        assert_eq!(site(&optional, got("REFUSED", &[])), "warn");
+        // No answer from the resolver, or no `dig`, is not about the name.
+        assert_eq!(site(&optional, Reply::NoServer), "fail");
+        assert_eq!(site(&optional, Reply::Missing), "fail");
+        // The same lookup of a name the site states fails.
+        assert_eq!(site(&query(Expect::Resolves), got("NXDOMAIN", &[])), "fail");
+    }
+
+    /// Fake `ssh` that answers section `i` of the script with `answers[i]`: a status and the
+    /// address of its `A` record, none for a status that carries no answer.
+    fn answering(dir: &std::path::Path, answers: &[(&str, &str)]) -> Runner {
+        let mut body = String::new();
+        for (i, (status, ip)) in answers.iter().enumerate() {
+            body.push_str(&format!(
+                "echo '@@{i}'; echo ';; ->>HEADER<<- opcode: QUERY, status: {status}, id: 1'; "
+            ));
+            if !ip.is_empty() {
+                body.push_str(&format!(
+                    "echo ';; ANSWER SECTION:'; echo 'name. 300 IN {} {ip}'; ",
+                    if i == 1 { "PTR" } else { "A" }
+                ));
+            }
+            body.push('\n');
+        }
+        body.push_str("printf '\\n@nico-pre-exit=0@\\n' >&2");
+        let path = dir.join("ssh");
+        probe::write_script(&path, &body);
+        Runner::default().with_ssh_program(path)
+    }
+
+    /// The whole check with External DNS and DPF: the NTP names at the site's own servers, no
+    /// static-asset record and a default repository that does not resolve are warnings that say
+    /// so; a repository the setup states that does not resolve is a failure.
+    #[test]
+    fn the_check_warns_about_names_the_site_may_not_use() {
+        let scope = |ctx: &Ctx| Scope {
+            external_dns: true,
+            dpf: true,
+            repos: dpf_repo_names(ctx),
+        };
+        // 0 apiHostname, 1 reverse, 2..8 the `.forge` names (api, api, pxe, pxe, static, ntp,
+        // ntp), 9 registry, then the repositories in the order the setup gives them.
+        let answers = |repos: &[(&'static str, &'static str)]| {
+            let mut all = vec![
+                ("NOERROR", "10.10.126.208"),
+                ("NOERROR", "api.site1.dc1.example.net"),
+                ("NOERROR", "10.10.126.208"),
+                ("NOERROR", "10.10.126.208"),
+                ("NOERROR", "10.10.126.197"),
+                ("NOERROR", "10.10.126.197"),
+                ("NXDOMAIN", ""),
+                ("NOERROR", "192.0.2.5"),
+                ("NOERROR", "192.0.2.5"),
+                ("NOERROR", "10.10.250.30"),
+            ];
+            all.extend_from_slice(repos);
+            all
+        };
+        let example = Example::new();
+        example.with_ctx(|ctx| {
+            let dir = tempfile::tempdir().unwrap();
+            let runner = answering(
+                dir.path(),
+                &answers(&[("NXDOMAIN", ""), ("NOERROR", "10.10.250.32")]),
+            );
+            let outcome = check(ctx.sd, &scope(ctx), &runner).unwrap();
+            let Outcome::Warn { observed, fix } = &outcome else {
+                panic!("{outcome:?}")
+            };
+            for want in [
+                "carbide-static-pxe.forge from probeHosts.admin 10.10.60.250: NXDOMAIN; ignore it if the site does not use this name",
+                "nico-ntp.forge from probeHosts.admin 10.10.60.250: answers 192.0.2.5, the planned VIPs are",
+                "DPF repository nvcr.io (setup.sh default) from probeHosts.admin 10.10.60.250: NXDOMAIN; ignore it",
+            ] {
+                assert!(observed.contains(want), "{want}: {observed}");
+            }
+            assert!(fix.contains("if the site uses that name"), "{fix}");
+        });
+
+        // The setup states the image repository: the same answer is a failure.
+        let example = Example::new();
+        example.splice(
+            "site-def.yaml",
+            "    NICO_DPF_HELM_REPO_CARBIDE: oci://registry.site1.dc1.example.net/nico-charts",
+            "    NICO_DPF_HELM_REPO_CARBIDE: oci://registry.site1.dc1.example.net/nico-charts\n    NICO_DPF_IMAGE_REPO: images.example.net/dpf",
+        );
+        example.with_ctx(|ctx| {
+            let dir = tempfile::tempdir().unwrap();
+            let runner = answering(
+                dir.path(),
+                &answers(&[
+                    ("NOERROR", "10.10.250.31"),
+                    ("NOERROR", "10.10.250.32"),
+                    ("NXDOMAIN", ""),
+                ]),
+            );
+            let outcome = check(ctx.sd, &scope(ctx), &runner).unwrap();
+            let Outcome::Fail { observed, .. } = &outcome else {
+                panic!("{outcome:?}")
+            };
+            assert!(
+                observed.contains(
+                    "DPF repository images.example.net from probeHosts.admin 10.10.60.250: NXDOMAIN"
+                ),
+                "{observed}"
+            );
+            assert!(!observed.contains("static-pxe"), "{observed}");
         });
     }
 
