@@ -21,10 +21,12 @@ mod bfb_registry;
 mod bgp_sessions;
 mod bmc_gateway;
 mod bmc_routes;
+mod cluster_vip;
 mod default_route;
 mod dns;
 mod evpn_peering;
 mod frr;
+mod kube;
 mod leaf_password;
 mod lldp;
 mod mtu;
@@ -757,19 +759,38 @@ pub(crate) const CHECKS: &[Check] = &[
     Check {
         id: "fabric.dpf.cluster-vip",
         expected: "with DPF installed, the DPU reaches the endpoint it joins the DPU cluster at",
-        detail: "Reads: with `dpf` `Install`, on a site controller over SSH, the `DPUCluster`'s \
-                 keepalived VIP (`clusterEndpoint.keepalived.vip`) and the NodePort of the Kamaji \
-                 `kube-apiserver` Service, which is the port the DPU's `kubeadm join` uses (not \
-                 6443); a TLS handshake to `<VIP>:<NodePort>` from `hosts.probeHosts.admin`.\n\
-                 Pass: the handshake completes; observed names the endpoint and the vantage \
-                 point.\n\
-                 Fail: no connection or no handshake; observed names the vantage point, the \
-                 address and the stage reached; fix: the route to the VIP from the DPU network, \
-                 or keepalived not holding the VIP.\n\
-                 Skip: when `dpf` is not `Install`; a run without `--scope dpf-installed`; no \
-                 `hosts.probeHosts.admin`.\n\
-                 Test: not written yet.",
-        run: None,
+        detail: "Reads: with `dpf` `Install`, the DPU cluster's control plane, a Kamaji \
+                 `TenantControlPlane` whose address is the `DPUCluster`'s keepalived VIP \
+                 (`clusterEndpoint.keepalived.vip`) and whose port is the NodePort of the \
+                 `kube-apiserver` port of the Service named like the `DPUCluster` (not 6443): \
+                 the DPU's `kubeadm join` goes to that `<VIP>:<NodePort>`. Three `kubectl` reads \
+                 over SSH on the first site controller that can list the `DPUCluster`s, in \
+                 `dpf-operator-system` (its user needs a kubeconfig); then, from \
+                 `hosts.probeHosts.admin`, which stands for the DPU network, `curl -k` for \
+                 `https://<VIP>:<NodePort>/version` (5 seconds to connect, 15 in all), the \
+                 certificate not verified.\n\
+                 Pass: the handshake completes and the API server answers any HTTP status (it \
+                 answers an anonymous request 401 or 403); observed `probeHosts.admin \
+                 10.10.60.250 reaches https://10.10.126.204:31342: TLS completes, the API \
+                 server answered 401; endpoint read from sc1`.\n\
+                 Fail: no connection (refused or unreachable, timed out) or no TLS handshake \
+                 (observed names the vantage point, curl's message and the endpoint); or no \
+                 endpoint: no `DPUCluster`, more than one, no keepalived VIP, a VIP that is not \
+                 an address, or no `kube-apiserver` NodePort; fix: the route from the DPU \
+                 network to the VIP, keepalived not holding the VIP, a firewall closing the \
+                 NodePort range (30000-32767 by default), or the DPF cluster manager's pods.\n\
+                 Skip: when `dpf` is not `Install`; no `hosts.probeHosts.admin`. Run without \
+                 `--scope dpf-installed` it is deferred (before `setup.sh` phase 5b there is no \
+                 DPU cluster). No site controller that can run `kubectl`, or a probe host \
+                 without `curl`, is an error, not a pass.\n\
+                 Test: `curl` 8.14 output captured against a local TLS server (an answer, a \
+                 plain HTTP port, refused, timed out); `kubectl`'s reads written by hand, since \
+                 no DPF cluster was available to capture them (the read script run here with a \
+                 stand-in `kubectl` to prove the name it reads is the one the next reads ask \
+                 for); the endpoint from the cluster in each case; the whole check over a \
+                 stand-in `ssh`, including a controller without `kubectl` passed over for the \
+                 next.",
+        run: Some(cluster_vip::run),
     },
 ];
 
@@ -777,6 +798,7 @@ pub(crate) const CHECKS: &[Check] = &[
 mod tests {
     use super::*;
     use crate::fixture::Example;
+    use crate::probe::{self, Runner};
 
     fn ids(rows: &[Row]) -> Vec<&str> {
         rows.iter().map(|r| r.id.as_str()).collect()
@@ -917,13 +939,22 @@ mod tests {
                 rows[0].fix
             );
 
-            // In the scope the two run: `fabric.dpf.cluster-vip` is not written yet, so it says
-            // so; `fabric.dpf.bfb-registry` is skipped by name so it runs no process here.
-            let mut skip_registry = skip;
-            skip_registry.push("fabric.dpf.bfb-registry".to_string());
-            let rows = with_test_scope(Some(Scope::DpfInstalled), || run(ctx, &[], &skip_registry));
-            assert_eq!(ids(&rows), ["fabric.dpf.cluster-vip"]);
-            assert_eq!(rows[0].observed, "not implemented yet");
+            // In the scope the two run: here over an `ssh` that always fails, so each answers
+            // with an error and no process leaves this host.
+            let only: Vec<String> = staged.iter().map(|id| id.to_string()).collect();
+            let failing = Runner::default().with_ssh_program("false");
+            let rows = probe::with_test_runner(failing, || {
+                with_test_scope(Some(Scope::DpfInstalled), || run(ctx, &only, &[]))
+            });
+            assert_eq!(ids(&rows), staged);
+            assert!(rows.iter().all(|r| r.status == Status::Error), "{rows:?}");
+            // And the rest of the table is deferred, naming the scope.
+            let rows = with_test_scope(Some(Scope::DpfInstalled), || run(ctx, &[], &only));
+            assert_eq!(rows.len(), CHECKS.len() - staged.len());
+            assert!(
+                rows.iter()
+                    .all(|r| r.observed == "deferred: outside --scope dpf-installed")
+            );
         });
     }
 }

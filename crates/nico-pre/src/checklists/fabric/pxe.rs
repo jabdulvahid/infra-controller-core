@@ -185,6 +185,7 @@ pub(super) fn curl_reason(status: i32) -> String {
         7 => "connection refused or the host is unreachable".to_string(),
         18 => "the connection closed before the whole file arrived".to_string(),
         28 => "timed out".to_string(),
+        35 => "the TLS handshake failed".to_string(),
         52 => "the server sent an empty reply".to_string(),
         56 => "the connection was reset".to_string(),
         n => format!("curl exit {n}"),

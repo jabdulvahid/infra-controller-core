@@ -31,15 +31,14 @@ use std::net::IpAddr;
 
 use eyre::eyre;
 
-use super::frr::{Sections, deferred_note};
+use super::frr::deferred_note;
+use super::kube::{self, Value};
 use super::pxe::{curl_message, curl_reason, exit_status};
 use super::vantage::probe_hosts;
 use crate::harness::{Ctx, Outcome};
 use crate::probe::{self, Runner, Target};
 use crate::sitedef::SiteDef;
 
-/// The namespace of the DPF operator and of the `bfb-registry` Pod and Service.
-const NAMESPACE: &str = "dpf-operator-system";
 /// The file `apt` reads from the repository the registry serves for the `dpu-agent` package.
 const PATH: &str = "/deb/Packages";
 /// Seconds `curl` waits to connect, and at most for the request.
@@ -58,16 +57,11 @@ pub(super) fn run(ctx: &Ctx) -> eyre::Result<Outcome> {
 /// The script a site controller runs: the three values that make the registry's address, each
 /// under a `@@nico-pre:` line with the exit status of `kubectl` after it.
 fn read_script() -> String {
-    format!(
-        "k() {{ out=$(kubectl -n {NAMESPACE} get \"$@\" 2>&1); st=$?; printf '%s\\nstatus=%s\\n' \"$out\" \"$st\"; }}\n\
-         echo '@@nico-pre:lb@@'; k dpfoperatorconfig -o jsonpath='{{.items[*].spec.provisioningController.registry.loadBalancerAddress}}'\n\
-         echo '@@nico-pre:port@@'; k svc bfb-registry -o jsonpath='{{.spec.ports[0].nodePort}}'\n\
-         echo '@@nico-pre:host@@'; k pod bfb-registry -o jsonpath='{{.status.hostIP}}'\n"
-    )
+    kube::prelude()
+        + "echo '@@nico-pre:lb@@'; k dpfoperatorconfig -o jsonpath='{.items[*].spec.provisioningController.registry.loadBalancerAddress}'\n\
+           echo '@@nico-pre:port@@'; k svc bfb-registry -o jsonpath='{.spec.ports[0].nodePort}'\n\
+           echo '@@nico-pre:host@@'; k pod bfb-registry -o jsonpath='{.status.hostIP}'\n"
 }
-
-/// What `kubectl` printed for one value: the value, or why it could not be read.
-type Value = Result<String, String>;
 
 /// What the cluster says about where the registry is.
 #[derive(Debug, Clone, PartialEq)]
@@ -80,43 +74,17 @@ struct Cluster {
     host: Value,
 }
 
-fn value(sections: &Sections, label: &str) -> Value {
-    let Some(text) = sections.get(label) else {
-        return Err("no output".to_string());
-    };
-    let body: Vec<&str> = text.lines().filter(|l| !l.starts_with("status=")).collect();
-    let body = body.join("\n").trim().to_string();
-    match exit_status(text) {
-        0 => Ok(body),
-        n => Err(body
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .map_or_else(|| format!("kubectl exit {n}"), str::to_string)),
-    }
-}
-
 /// Reads the cluster from one site controller. A controller that cannot list the
 /// `DPFOperatorConfig` (no `kubectl`, no kubeconfig, no such resource) is unreadable: another one
 /// may answer.
 fn read_cluster(runner: &Runner, target: &Target) -> Result<Cluster, String> {
-    let out = runner
-        .run(target, &["sh", "-c", &read_script()], None)
-        .map_err(|e| e.to_string())?;
-    let sections = Sections::parse(&out.stdout_text());
-    if sections.is_empty() {
-        return Err(
-            match out.stderr_text().lines().find(|l| !l.trim().is_empty()) {
-                Some(err) => format!("no output ({err}; exit {})", out.status),
-                None => format!("no output (exit {})", out.status),
-            },
-        );
-    }
-    let load_balancer = value(&sections, "lb")
+    let sections = kube::read(runner, target, &read_script())?;
+    let load_balancer = kube::value(&sections, "lb")
         .map_err(|e| format!("cannot list the DPFOperatorConfig with kubectl: {e}"))?;
     Ok(Cluster {
         load_balancer,
-        port: value(&sections, "port"),
-        host: value(&sections, "host"),
+        port: kube::value(&sections, "port"),
+        host: kube::value(&sections, "host"),
     })
 }
 
@@ -176,14 +144,14 @@ fn probe_script(url: &str) -> String {
 
 /// What one request said.
 #[derive(Debug, Default, Clone, PartialEq)]
-struct Reply {
+pub(super) struct Reply {
     /// The exit status of `curl`.
-    status: i32,
-    code: Option<u16>,
-    message: Option<String>,
+    pub(super) status: i32,
+    pub(super) code: Option<u16>,
+    pub(super) message: Option<String>,
 }
 
-fn parse_reply(text: &str) -> Reply {
+pub(super) fn parse_reply(text: &str) -> Reply {
     Reply {
         status: exit_status(text),
         code: text
@@ -209,15 +177,20 @@ fn judge(r: &Reply) -> Verdict {
             "answers {code}, not 200: another service may hold the address"
         )),
         (0, None) => Verdict::Fail("no HTTP status in the answer".to_string()),
-        (n, _) => Verdict::Fail(match &r.message {
-            // curl's own words, without the `(7) ` of its exit status.
-            Some(m) => format!(
-                "{}: {}",
-                curl_reason(n),
-                m.split_once(") ").map_or(m.as_str(), |(_, words)| words)
-            ),
-            None => curl_reason(n),
-        }),
+        (_, _) => Verdict::Fail(failure(r)),
+    }
+}
+
+/// Why a request failed: what the exit status of `curl` means, and curl's own words without the
+/// `(7) ` of the status.
+pub(super) fn failure(r: &Reply) -> String {
+    let reason = curl_reason(r.status);
+    match &r.message {
+        Some(m) => format!(
+            "{reason}: {}",
+            m.split_once(") ").map_or(m.as_str(), |(_, words)| words)
+        ),
+        None => reason,
     }
 }
 
@@ -319,7 +292,8 @@ fn check(sd: &SiteDef, runner: &Runner) -> eyre::Result<Outcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::checklists::fabric::frr::fixture_section;
+    use crate::checklists::fabric::frr::{Sections, fixture_section};
+    use crate::checklists::fabric::kube::value;
     use crate::fixture::Example;
 
     /// What curl 8.14 printed for the request this check makes (captured in containers against a
