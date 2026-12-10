@@ -119,8 +119,10 @@ struct FabricArgs {
     /// checks on the admin segment, from a site controller's installed OS before its DPU is set
     /// up; `dpf-installed` is the DPF reachability checks (the BFB registry and the DPU-cluster
     /// endpoint), from the probe hosts the site definition states, after setup.sh phase 5b and
-    /// before Core. Without a scope the whole table runs except the `dpf-installed` checks,
-    /// which are deferred. A check named in `--only` that the scope leaves out is an error
+    /// before Core; `core-installed` is the DHCP path to the NICo API (a relayed DHCP request from
+    /// a probe host reaches the DHCP server and its hook reaches the API), after setup.sh phase 6.
+    /// Without a scope the whole table runs except the `dpf-installed` and `core-installed`
+    /// checks, which are deferred. A check named in `--only` that the scope leaves out is an error
     #[arg(long, value_enum)]
     scope: Option<checklists::fabric::Scope>,
 }
@@ -727,8 +729,8 @@ fn site_def_template(args: &SiteDefArgs) -> ExitCode {
 mod tests {
     use super::*;
 
-    /// `--scope` is a flag of `fabric` only, takes `services`, `pre-dpu` or `dpf-installed`, and
-    /// is optional.
+    /// `--scope` is a flag of `fabric` only, takes `services`, `pre-dpu`, `dpf-installed` or
+    /// `core-installed`, and is optional.
     #[test]
     fn scope_is_a_fabric_flag() {
         use checklists::fabric::Scope;
@@ -754,11 +756,21 @@ mod tests {
             scope(&["fabric", "--site-def", "s.yaml", "--scope", "dpf-installed"]),
             Some(Scope::DpfInstalled)
         );
+        assert_eq!(
+            scope(&[
+                "fabric",
+                "--site-def",
+                "s.yaml",
+                "--scope",
+                "core-installed"
+            ]),
+            Some(Scope::CoreInstalled)
+        );
         let err = parse(&["fabric", "--site-def", "s.yaml", "--scope", "underlay"])
             .err()
             .expect("refused");
         assert!(
-            ["services", "pre-dpu", "dpf-installed"]
+            ["services", "pre-dpu", "dpf-installed", "core-installed"]
                 .iter()
                 .all(|v| err.to_string().contains(v)),
             "{err}"

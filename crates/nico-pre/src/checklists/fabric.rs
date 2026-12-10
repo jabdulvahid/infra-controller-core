@@ -23,6 +23,7 @@ mod bmc_gateway;
 mod bmc_routes;
 mod cluster_vip;
 mod default_route;
+mod dhcp_api_path;
 mod dns;
 mod evpn_peering;
 mod frr;
@@ -58,11 +59,16 @@ pub(crate) enum Scope {
     /// so a probe cannot pass; a run without this scope defers these checks. The probes run from
     /// the probe hosts the site definition states, not from this host.
     DpfInstalled,
+    /// What needs Core deployed (`setup.sh` phase 6): a relayed DHCP request reaches the NICo DHCP
+    /// server and its hook reaches the NICo API. Before Core there is no DHCP server to answer; a
+    /// run without this scope defers the check. The probes run from the probe hosts the site
+    /// definition states, not from this host.
+    CoreInstalled,
 }
 
-/// Where in the bring-up the checks of [`Scope::DpfInstalled`] become possible, for the text that
-/// defers them.
-const DPF_STAGE: &str = "after setup.sh phase 5b, before Core";
+/// The scopes whose checks a run without a scope leaves out, since they can pass only at a later
+/// stage of the bring-up.
+const STAGED: [Scope; 2] = [Scope::DpfInstalled, Scope::CoreInstalled];
 
 impl Scope {
     fn name(self) -> &'static str {
@@ -70,7 +76,23 @@ impl Scope {
             Scope::Services => "services",
             Scope::PreDpu => "pre-dpu",
             Scope::DpfInstalled => "dpf-installed",
+            Scope::CoreInstalled => "core-installed",
         }
+    }
+
+    /// Where in the bring-up the checks of a staged scope become possible, for the text that
+    /// defers them.
+    fn stage(self) -> &'static str {
+        match self {
+            Scope::DpfInstalled => "after setup.sh phase 5b, before Core",
+            Scope::CoreInstalled => "after setup.sh phase 6, with Core deployed",
+            Scope::Services | Scope::PreDpu => "",
+        }
+    }
+
+    /// The staged scope that holds the check `id`, if any.
+    fn staged_for(id: &str) -> Option<Scope> {
+        STAGED.into_iter().find(|s| s.checks().contains(&id))
     }
 
     /// Whether the probes of the admin segment run from this host (the staging host, or the site
@@ -93,6 +115,7 @@ impl Scope {
                 "fabric.ntp.sync",
             ],
             Scope::DpfInstalled => &["fabric.dpf.bfb-registry", "fabric.dpf.cluster-vip"],
+            Scope::CoreInstalled => &["fabric.dhcp.api-path"],
         }
     }
 }
@@ -133,46 +156,44 @@ fn with_test_scope<T>(scope: Option<Scope>, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Why a check is not run: it lies outside the scope of this run, or it needs the scope that is
-/// not given (the checks of [`Scope::DpfInstalled`] are left out of a run without a scope).
-fn deferral(scope: Option<Scope>) -> String {
-    match scope {
-        Some(scope) => format!("outside --scope {}", scope.name()),
-        None => format!("needs --scope {} ({DPF_STAGE})", Scope::DpfInstalled.name()),
+/// Why the check `id` is not run: it lies outside the scope of this run, or it needs the staged
+/// scope that is not given (the checks of [`STAGED`] are left out of a run without a scope).
+fn deferral(scope: Option<Scope>, id: &str) -> String {
+    match (scope, Scope::staged_for(id)) {
+        (Some(scope), _) => format!("outside --scope {}", scope.name()),
+        (None, Some(staged)) => format!("needs --scope {} ({})", staged.name(), staged.stage()),
+        (None, None) => String::new(),
     }
 }
 
 /// Runs the fabric table. With a scope the checks outside it are reported as deferred, and one
 /// named in `--only` that the scope leaves out is an error that says so. Without a scope the
-/// whole table runs but for the checks of [`Scope::DpfInstalled`], which are deferred the same
-/// way, since they can pass only once the DPF operator is installed.
+/// whole table runs but for the checks of the [`STAGED`] scopes, which are deferred the same
+/// way, since they can pass only at a later stage of the bring-up.
 pub(super) fn run(ctx: &Ctx, only: &[String], skip: &[String]) -> Vec<Row> {
     let scope = scope();
-    let staged = Scope::DpfInstalled.checks();
     let outside = |id: &str| match scope {
         Some(scope) => !scope.checks().contains(&id),
-        None => staged.contains(&id),
+        None => Scope::staged_for(id).is_some(),
     };
-    let why = deferral(scope);
     let known = |id: &str| CHECKS.iter().any(|c| c.id == id);
     let mut rows: Vec<Row> = only
         .iter()
         .filter(|id| known(id) && outside(id))
         .map(|id| {
-            let (expected, fix) = match scope {
-                Some(_) => (
+            let (expected, fix) = match (scope, Scope::staged_for(id)) {
+                (Some(_), _) => (
                     "a check inside the --scope of this run",
                     "run it without --scope, or name a check of the scope (`nico-pre checks` lists the ids)".to_string(),
                 ),
-                None => (
+                (None, staged) => (
                     "a check of a run without --scope",
-                    format!(
-                        "run it with `--scope {}` {DPF_STAGE}",
-                        Scope::DpfInstalled.name()
-                    ),
+                    staged.map_or(String::new(), |s| {
+                        format!("run it with `--scope {}` {}", s.name(), s.stage())
+                    }),
                 ),
             };
-            Row::error(id.clone(), expected, why.clone()).with_fix(fix)
+            Row::error(id.clone(), expected, deferral(scope, id)).with_fix(fix)
         })
         .collect();
     let inside: Vec<Check> = CHECKS
@@ -207,7 +228,14 @@ pub(super) fn run(ctx: &Ctx, only: &[String], skip: &[String]) -> Vec<Row> {
             CHECKS
                 .iter()
                 .filter(|c| outside(c.id) && !skip.iter().any(|s| s == c.id))
-                .map(|c| Row::new(c.id, Status::Skip, c.expected, format!("deferred: {why}"))),
+                .map(|c| {
+                    Row::new(
+                        c.id,
+                        Status::Skip,
+                        c.expected,
+                        format!("deferred: {}", deferral(scope, c.id)),
+                    )
+                }),
         );
     }
     rows
@@ -792,6 +820,54 @@ pub(crate) const CHECKS: &[Check] = &[
                  next.",
         run: Some(cluster_vip::run),
     },
+    Check {
+        id: "fabric.dhcp.api-path",
+        expected: "a relayed DHCP request from a probe host reaches the NICo DHCP server, and its hook reaches the NICo API",
+        detail: "Reads: `serviceVips.dhcp`; each probe host the site definition states \
+                 (`hosts.probeHosts.admin`, `hosts.bmcProbeHost`) sends two DHCPDISCOVERs to \
+                 that address on UDP 67 with `python3` (standard library only; it uses source \
+                 port 67 when it may and any port when not), as a relay agent would: hops 1, a \
+                 relay address `giaddr` of `192.0.2.1` (TEST-NET-1, which no NICo segment has) and \
+                 Option 82, each from its own locally administered MAC. The hook calls the API, \
+                 the API refuses the request (\"No network segment defined for relay \
+                 addresses\") and the hook drops it, so no address is allocated and no interface \
+                 is created; nothing is sent back. The evidence is the `nico-dhcp` pod's log in \
+                 `nico-system`, read with `kubectl` on the first site controller that can list \
+                 the pods (its user needs a kubeconfig), cut to the lines that name the MACs: the \
+                 hook's \"Error getting info back from the machine discovery\" line carries the \
+                 API's gRPC status.\n\
+                 Pass: every packet's line carries a status that is not a failure to get through \
+                 (any but `Unavailable`, `DeadlineExceeded`, `Unauthenticated` or \
+                 `PermissionDenied`); observed `4 packets from 2 vantage points reached the DHCP \
+                 server at 10.10.126.194 and its hook reached the API (pod/nico-dhcp-68b588d8dc-7gkt2: \
+                 Internal Internal error: No network segment defined for relay addresses: \
+                 [192.0.2.1]); logs read from sc1`.\n\
+                 Warn: one of a probe host's two packets was not logged by any pod (a lost \
+                 datagram is possible).\n\
+                 Fail: the hook logged the packet but could not reach the API (a transport, TLS or \
+                 timeout error, or one of the statuses above; observed names the probe host, the \
+                 pod and the error); neither packet of a probe host was logged (it never \
+                 reached the server; observed names the probe host and the VIP); or no \
+                 `nico-dhcp` pod exists. Fix: the DHCP pod's DNS, route, network policy or \
+                 certificate toward `nico-api`, the route from the probe host to the VIP on UDP 67 \
+                 (`fabric.vip.return-path`), or deploying Core.\n\
+                 Skip: `serviceVips.dhcp` is an IPv6 address; no site controller or no probe host \
+                 stated, a segment without one listed as deferred. Run without `--scope \
+                 core-installed` it is deferred (before `setup.sh` phase 6 there is no DHCP \
+                 server). No controller that can run `kubectl`, or a probe host without `python3`, \
+                 is an error, not a pass.\n\
+                 It does not show that a segment's own relay exists or is configured: the packet \
+                 starts at the probe host, not in the segment, and a real segment's relay address \
+                 would make NICo allocate. It shows the DHCP server, the hook and the API reach \
+                 each other, and the path from each probe host to the VIP.\n\
+                 Test: the hook's log lines as they were captured on a running NICo (the API \
+                 refusing a relay address; a request with an invalid vendor class); the lines for \
+                 a hook that cannot get through written by hand; the sender run here against a \
+                 local socket to prove the packet it builds (relay fields, MAC, Option 82); the \
+                 whole check over a stand-in `ssh`, including a controller without `kubectl` \
+                 passed over for the next.",
+        run: Some(dhcp_api_path::run),
+    },
 ];
 
 #[cfg(test)]
@@ -954,6 +1030,63 @@ mod tests {
             assert!(
                 rows.iter()
                     .all(|r| r.observed == "deferred: outside --scope dpf-installed")
+            );
+        });
+    }
+
+    /// `core-installed` is its own staged scope: a run without a scope defers its check naming
+    /// the scope and the stage; `--only` naming it is an error with the fix; in the scope it
+    /// runs, and the rest of the table is deferred, naming the scope.
+    #[test]
+    fn the_dhcp_api_check_needs_the_core_scope() {
+        let example = Example::new();
+        example.with_ctx(|ctx| {
+            assert_eq!(Scope::CoreInstalled.checks(), ["fabric.dhcp.api-path"]);
+            assert_eq!(Scope::staged_for("fabric.dhcp.api-path"), Some(Scope::CoreInstalled));
+            assert_eq!(Scope::staged_for("fabric.dpf.cluster-vip"), Some(Scope::DpfInstalled));
+            assert_eq!(Scope::staged_for("fabric.dns.resolution"), None);
+
+            // Every other check is skipped by name, so none runs a process here.
+            let skip: Vec<String> = CHECKS
+                .iter()
+                .map(|c| c.id)
+                .filter(|id| *id != "fabric.dhcp.api-path")
+                .map(str::to_string)
+                .collect();
+            let rows = with_test_scope(None, || run(ctx, &[], &skip));
+            assert_eq!(ids(&rows), ["fabric.dhcp.api-path"]);
+            assert_eq!(rows[0].status, Status::Skip);
+            assert_eq!(
+                rows[0].observed,
+                "deferred: needs --scope core-installed (after setup.sh phase 6, with Core deployed)"
+            );
+
+            let only = vec!["fabric.dhcp.api-path".to_string()];
+            let rows = with_test_scope(None, || run(ctx, &only, &[]));
+            assert_eq!(rows[0].status, Status::Error);
+            assert!(rows[0].observed.starts_with("needs --scope core-installed"));
+            assert!(
+                rows[0]
+                    .fix
+                    .as_deref()
+                    .is_some_and(|f| f.contains("--scope core-installed")),
+                "{:?}",
+                rows[0].fix
+            );
+
+            // In the scope it runs (over an `ssh` that always fails, so it answers with an
+            // error); the rest is deferred, naming the scope.
+            let failing = Runner::default().with_ssh_program("false");
+            let rows = probe::with_test_runner(failing, || {
+                with_test_scope(Some(Scope::CoreInstalled), || run(ctx, &only, &[]))
+            });
+            assert_eq!(ids(&rows), ["fabric.dhcp.api-path"]);
+            assert_eq!(rows[0].status, Status::Error);
+            let rows = with_test_scope(Some(Scope::CoreInstalled), || run(ctx, &[], &only));
+            assert_eq!(rows.len(), CHECKS.len() - 1);
+            assert!(
+                rows.iter()
+                    .all(|r| r.observed == "deferred: outside --scope core-installed")
             );
         });
     }

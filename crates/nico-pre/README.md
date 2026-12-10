@@ -217,6 +217,7 @@ and reports the rest as deferred:
 nico-pre fabric --site-def site.yaml --scope services       # DNS, NTP and the DHCP relay
 nico-pre fabric --site-def site.yaml --scope pre-dpu        # MTU, DNS and NTP on the admin segment
 nico-pre fabric --site-def site.yaml --scope dpf-installed  # the DPF reachability checks
+nico-pre fabric --site-def site.yaml --scope core-installed # the DHCP path to the NICo API
 ```
 
 - `services` is for the stage where no site controller is on the fabric yet. The admin segment is
@@ -232,9 +233,19 @@ nico-pre fabric --site-def site.yaml --scope dpf-installed  # the DPF reachabili
   `kubectl` on a site controller. Before phase 5b nothing holds the VIP and there is no
   `bfb-registry`, so these two cannot pass; a run without a scope leaves them out and reports
   `deferred: needs --scope dpf-installed (after setup.sh phase 5b, before Core)`.
+- `core-installed` is for after `setup.sh` phase 6, with Core deployed: `fabric.dhcp.api-path`.
+  Each probe host the site definition states sends two relayed DHCPDISCOVERs to `serviceVips.dhcp`
+  with `python3`, with a relay address no NICo segment has (`192.0.2.1`), so the NICo API refuses
+  them and nothing is allocated; then the `nico-dhcp` pod's log is read with `kubectl` on a site
+  controller. A gRPC status from the API in the log means the DHCP server's hook reached the API; a
+  transport or TLS error means it did not; no line means the packet never reached the server. The
+  check does not show that a segment's own relay is configured (that needs a packet from inside
+  the segment, or the switch). The probe host needs `python3`, and the controller a kubeconfig.
+  A run without a scope reports it as
+  `deferred: needs --scope core-installed (after setup.sh phase 6, with Core deployed)`.
 - Every check outside the scope is reported as `deferred: outside --scope <name>`. A check
   named with `--only` that the scope leaves out is an error that says so; run without `--scope`
-  to include it (the `dpf-installed` checks need that scope).
+  to include it (the `dpf-installed` and `core-installed` checks need their scope).
 - With `services` or `pre-dpu`, a check that runs from this host needs its tool here, as on a probe host: `dig` for DNS,
   `python3` for NTP and `ping` for the MTU.
 

@@ -131,6 +131,11 @@ impl Sections {
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// Every section, as its label and its text, in the order printed.
+    pub(super) fn entries(&self) -> &[(String, String)] {
+        &self.0
+    }
 }
 
 /// The script a DPU runs for `commands` (label, the command line to run inside the HBN
