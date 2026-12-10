@@ -33,18 +33,18 @@ pub(super) struct Vantage {
     pub(super) admin: bool,
 }
 
-/// The vantage points the site definition states, and what the others lack. With a `--scope` the
-/// admin segment is probed from this host (the staging host, or the site controller the tool runs
+/// The vantage points the site definition states, and what the others lack. With `--scope services` or
+/// `pre-dpu` the admin segment is probed from this host (the staging host, or the site controller the tool runs
 /// on), and with `pre-dpu` the BMC segment is left out.
 pub(super) fn probe_hosts(sd: &SiteDef) -> (Vec<Vantage>, Vec<&'static str>) {
     let mut out = Vec::new();
     let mut deferred = Vec::new();
     let scope = super::scope();
-    if let Some(scope) = scope {
+    if let Some(scope) = scope.filter(|s| s.probes_from_this_host()) {
         out.push(Vantage {
             name: match scope {
                 super::Scope::Services => "this host (the staging host)".to_string(),
-                super::Scope::PreDpu => "this host (the site controller)".to_string(),
+                _ => "this host (the site controller)".to_string(),
             },
             target: Target::Local,
             admin: true,
@@ -114,7 +114,8 @@ mod tests {
 
     /// Without a scope the probe hosts of the site definition are the vantage points. With
     /// `services` the admin segment is probed from this host and the BMC probe host stays; with
-    /// `pre-dpu` only this host remains and the BMC segment is deferred, naming the scope.
+    /// `pre-dpu` only this host remains and the BMC segment is deferred, naming the scope; with
+    /// `dpf-installed` the probe hosts are the ones the site definition states.
     #[test]
     fn a_scope_probes_the_admin_segment_from_this_host() {
         let example = Example::new();
@@ -148,6 +149,11 @@ mod tests {
                     vec!["the BMC segment (outside --scope pre-dpu)"],
                     vec![true]
                 )
+            );
+            // `dpf-installed` probes from the hosts the site definition states, as with no scope.
+            assert_eq!(
+                names(ctx.sd, Some(Scope::DpfInstalled)),
+                names(ctx.sd, None)
             );
         });
     }

@@ -39,7 +39,7 @@ use std::sync::OnceLock;
 use crate::check::{Row, Status};
 use crate::harness::{self, Check, Ctx};
 
-/// Which checks can run before the fabric is up, as `--scope` selects them. The others are
+/// Which checks can run at a stage of the bring-up, as `--scope` selects them. The others are
 /// reported as deferred, naming the scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum Scope {
@@ -49,14 +49,31 @@ pub(crate) enum Scope {
     /// What can run from a site controller's installed OS before its DPU is set up: the MTU,
     /// DNS and NTP checks on the admin segment.
     PreDpu,
+    /// What needs the DPF operator installed (`setup.sh` phase 5b) and Core not yet deployed
+    /// (phase 6): the DPU's BMC and the DPU reach `bfb-registry`, and the DPU reaches the
+    /// DPU-cluster endpoint. Before phase 5b nothing owns the VIP and there is no `bfb-registry`,
+    /// so a probe cannot pass; a run without this scope defers these checks. The probes run from
+    /// the probe hosts the site definition states, not from this host.
+    DpfInstalled,
 }
+
+/// Where in the bring-up the checks of [`Scope::DpfInstalled`] become possible, for the text that
+/// defers them.
+const DPF_STAGE: &str = "after setup.sh phase 5b, before Core";
 
 impl Scope {
     fn name(self) -> &'static str {
         match self {
             Scope::Services => "services",
             Scope::PreDpu => "pre-dpu",
+            Scope::DpfInstalled => "dpf-installed",
         }
+    }
+
+    /// Whether the probes of the admin segment run from this host (the staging host, or the site
+    /// controller the tool runs on) instead of the probe hosts the site definition states.
+    fn probes_from_this_host(self) -> bool {
+        matches!(self, Scope::Services | Scope::PreDpu)
     }
 
     /// The checks of the scope.
@@ -72,6 +89,7 @@ impl Scope {
                 "fabric.dns.resolution",
                 "fabric.ntp.sync",
             ],
+            Scope::DpfInstalled => &["fabric.dpf.bfb-registry", "fabric.dpf.cluster-vip"],
         }
     }
 }
@@ -112,24 +130,46 @@ fn with_test_scope<T>(scope: Option<Scope>, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Runs the fabric table. With a scope the checks outside it are reported as deferred,
-/// and one named in `--only` that the scope leaves out is an error that says so.
+/// Why a check is not run: it lies outside the scope of this run, or it needs the scope that is
+/// not given (the checks of [`Scope::DpfInstalled`] are left out of a run without a scope).
+fn deferral(scope: Option<Scope>) -> String {
+    match scope {
+        Some(scope) => format!("outside --scope {}", scope.name()),
+        None => format!("needs --scope {} ({DPF_STAGE})", Scope::DpfInstalled.name()),
+    }
+}
+
+/// Runs the fabric table. With a scope the checks outside it are reported as deferred, and one
+/// named in `--only` that the scope leaves out is an error that says so. Without a scope the
+/// whole table runs but for the checks of [`Scope::DpfInstalled`], which are deferred the same
+/// way, since they can pass only once the DPF operator is installed.
 pub(super) fn run(ctx: &Ctx, only: &[String], skip: &[String]) -> Vec<Row> {
-    let Some(scope) = scope() else {
-        return harness::run(CHECKS, ctx, only, skip);
+    let scope = scope();
+    let staged = Scope::DpfInstalled.checks();
+    let outside = |id: &str| match scope {
+        Some(scope) => !scope.checks().contains(&id),
+        None => staged.contains(&id),
     };
-    let outside = |id: &str| !scope.checks().contains(&id);
+    let why = deferral(scope);
     let known = |id: &str| CHECKS.iter().any(|c| c.id == id);
     let mut rows: Vec<Row> = only
         .iter()
         .filter(|id| known(id) && outside(id))
         .map(|id| {
-            Row::error(
-                id.clone(),
-                "a check inside the --scope of this run",
-                format!("outside --scope {}", scope.name()),
-            )
-            .with_fix("run it without --scope, or name a check of the scope (`nico-pre checks` lists the ids)")
+            let (expected, fix) = match scope {
+                Some(_) => (
+                    "a check inside the --scope of this run",
+                    "run it without --scope, or name a check of the scope (`nico-pre checks` lists the ids)".to_string(),
+                ),
+                None => (
+                    "a check of a run without --scope",
+                    format!(
+                        "run it with `--scope {}` {DPF_STAGE}",
+                        Scope::DpfInstalled.name()
+                    ),
+                ),
+            };
+            Row::error(id.clone(), expected, why.clone()).with_fix(fix)
         })
         .collect();
     let inside: Vec<Check> = CHECKS
@@ -164,14 +204,7 @@ pub(super) fn run(ctx: &Ctx, only: &[String], skip: &[String]) -> Vec<Row> {
             CHECKS
                 .iter()
                 .filter(|c| outside(c.id) && !skip.iter().any(|s| s == c.id))
-                .map(|c| {
-                    Row::new(
-                        c.id,
-                        Status::Skip,
-                        c.expected,
-                        format!("deferred: outside --scope {}", scope.name()),
-                    )
-                }),
+                .map(|c| Row::new(c.id, Status::Skip, c.expected, format!("deferred: {why}"))),
         );
     }
     rows
@@ -681,6 +714,44 @@ pub(crate) const CHECKS: &[Check] = &[
                  whole check over a stand-in `ssh`.",
         run: Some(registry_tls::run),
     },
+    Check {
+        id: "fabric.dpf.bfb-registry",
+        expected: "with DPF installed, the DPU's BMC and the DPU reach the BFB registry over HTTP",
+        detail: "Reads: with `dpf` `Install`, on a site controller over SSH, the `bfb-registry` \
+                 Service of `dpf-operator-system` (its NodePort) and the controller node address \
+                 DPF builds the BFB URL from: the DPF provisioning controller, with NICo's setup \
+                 (a Redfish install and no load-balancer address), has the DPU's BMC download the \
+                 BFB and `bf.cfg` over plain HTTP from `http://<node address>:<NodePort>/bfb/`, \
+                 and the DPU then installs its `dpu-agent` package from the same address under \
+                 `/deb/`. `GET /bfb/` from `hosts.bmcProbeHost` and `GET /deb/` from \
+                 `hosts.probeHosts.admin`.\n\
+                 Pass: both answer 200 from their vantage point.\n\
+                 Fail: no connection (refused, no route, timed out) or another status; observed \
+                 names the vantage point, the address and the stage reached; fix: the route from \
+                 that segment to the controller node, or a firewall closing the NodePort range.\n\
+                 Skip: when `dpf` is not `Install`; a run without `--scope dpf-installed` \
+                 (before phase 5b there is no `bfb-registry`); no probe host for a vantage point, \
+                 listed as deferred.\n\
+                 Test: not written yet.",
+        run: None,
+    },
+    Check {
+        id: "fabric.dpf.cluster-vip",
+        expected: "with DPF installed, the DPU reaches the endpoint it joins the DPU cluster at",
+        detail: "Reads: with `dpf` `Install`, on a site controller over SSH, the `DPUCluster`'s \
+                 keepalived VIP (`clusterEndpoint.keepalived.vip`) and the NodePort of the Kamaji \
+                 `kube-apiserver` Service, which is the port the DPU's `kubeadm join` uses (not \
+                 6443); a TLS handshake to `<VIP>:<NodePort>` from `hosts.probeHosts.admin`.\n\
+                 Pass: the handshake completes; observed names the endpoint and the vantage \
+                 point.\n\
+                 Fail: no connection or no handshake; observed names the vantage point, the \
+                 address and the stage reached; fix: the route to the VIP from the DPU network, \
+                 or keepalived not holding the VIP.\n\
+                 Skip: when `dpf` is not `Install`; a run without `--scope dpf-installed`; no \
+                 `hosts.probeHosts.admin`.\n\
+                 Test: not written yet.",
+        run: None,
+    },
 ];
 
 #[cfg(test)]
@@ -699,7 +770,7 @@ mod tests {
         let example = Example::new();
         example.with_ctx(|ctx| {
             let all: Vec<&str> = CHECKS.iter().map(|c| c.id).collect();
-            for scope in [Scope::Services, Scope::PreDpu] {
+            for scope in [Scope::Services, Scope::PreDpu, Scope::DpfInstalled] {
                 // The checks of the scope are skipped by name so none runs a process here.
                 let skip: Vec<String> = scope.checks().iter().map(|c| c.to_string()).collect();
                 let rows = with_test_scope(Some(scope), || run(ctx, &[], &skip));
@@ -720,7 +791,7 @@ mod tests {
                 }
             }
             // Every check a scope names exists.
-            for scope in [Scope::Services, Scope::PreDpu] {
+            for scope in [Scope::Services, Scope::PreDpu, Scope::DpfInstalled] {
                 for id in scope.checks() {
                     assert!(all.contains(id), "{id} is not a fabric check");
                 }
@@ -782,6 +853,56 @@ mod tests {
             let only = vec!["fabric.dhcp.relay".to_string()];
             let rows = with_test_scope(None, || run(ctx, &only, &[]));
             assert_eq!(ids(&rows), ["fabric.dhcp.relay"]);
+        });
+    }
+    /// Without a scope the whole table runs but for the checks of `dpf-installed`, which are
+    /// deferred naming the scope; `--only` naming one of them is an error with the fix; with the
+    /// scope they run, and the probes stay on the probe hosts the site definition states.
+    #[test]
+    fn the_dpf_checks_need_their_scope() {
+        let example = Example::new();
+        example.with_ctx(|ctx| {
+            let staged = Scope::DpfInstalled.checks();
+            assert_eq!(
+                staged,
+                ["fabric.dpf.bfb-registry", "fabric.dpf.cluster-vip"]
+            );
+            let all: Vec<&str> = CHECKS.iter().map(|c| c.id).collect();
+            // Every other check is skipped by name, so none runs a process here.
+            let skip: Vec<String> = all
+                .iter()
+                .filter(|id| !staged.contains(id))
+                .map(|id| id.to_string())
+                .collect();
+            let rows = with_test_scope(None, || run(ctx, &[], &skip));
+            assert_eq!(ids(&rows), staged);
+            for r in &rows {
+                assert_eq!(r.status, Status::Skip, "{}", r.id);
+                assert_eq!(
+                    r.observed,
+                    "deferred: needs --scope dpf-installed (after setup.sh phase 5b, before Core)"
+                );
+            }
+
+            let only = vec!["fabric.dpf.bfb-registry".to_string()];
+            let rows = with_test_scope(None, || run(ctx, &only, &[]));
+            assert_eq!(ids(&rows), ["fabric.dpf.bfb-registry"]);
+            assert_eq!(rows[0].status, Status::Error);
+            assert!(rows[0].observed.starts_with("needs --scope dpf-installed"));
+            assert!(
+                rows[0]
+                    .fix
+                    .as_deref()
+                    .is_some_and(|f| f.contains("--scope dpf-installed")),
+                "{:?}",
+                rows[0].fix
+            );
+
+            // In the scope the two run (not written yet, so they say so) and the rest is
+            // deferred, naming the scope.
+            let rows = with_test_scope(Some(Scope::DpfInstalled), || run(ctx, &[], &skip));
+            assert_eq!(ids(&rows), staged);
+            assert!(rows.iter().all(|r| r.observed == "not implemented yet"));
         });
     }
 }

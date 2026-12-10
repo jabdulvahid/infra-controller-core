@@ -113,11 +113,14 @@ enum Command {
 struct FabricArgs {
     #[command(flatten)]
     common: ChecklistArgs,
-    /// Run only the checks that can run before the fabric is up, from this host, and report the
-    /// others as deferred: `services` is DNS, NTP and the DHCP relay, from this host (the staging
-    /// host) and the BMC probe host, before any site controller is on the fabric; `pre-dpu` is
-    /// the MTU, DNS and NTP checks on the admin segment, from a site controller's installed OS
-    /// before its DPU is set up. A check named in `--only` that the scope leaves out is an error
+    /// Run only the checks of one stage of the bring-up and report the others as deferred:
+    /// `services` is DNS, NTP and the DHCP relay, from this host (the staging host) and the BMC
+    /// probe host, before any site controller is on the fabric; `pre-dpu` is the MTU, DNS and NTP
+    /// checks on the admin segment, from a site controller's installed OS before its DPU is set
+    /// up; `dpf-installed` is the DPF reachability checks (the BFB registry and the DPU-cluster
+    /// endpoint), from the probe hosts the site definition states, after setup.sh phase 5b and
+    /// before Core. Without a scope the whole table runs except the `dpf-installed` checks,
+    /// which are deferred. A check named in `--only` that the scope leaves out is an error
     #[arg(long, value_enum)]
     scope: Option<checklists::fabric::Scope>,
 }
@@ -724,7 +727,8 @@ fn site_def_template(args: &SiteDefArgs) -> ExitCode {
 mod tests {
     use super::*;
 
-    /// `--scope` is a flag of `fabric` only, takes `services` or `pre-dpu`, and is optional.
+    /// `--scope` is a flag of `fabric` only, takes `services`, `pre-dpu` or `dpf-installed`, and
+    /// is optional.
     #[test]
     fn scope_is_a_fabric_flag() {
         use checklists::fabric::Scope;
@@ -746,11 +750,17 @@ mod tests {
             scope(&["fabric", "--site-def", "s.yaml", "--scope", "pre-dpu"]),
             Some(Scope::PreDpu)
         );
+        assert_eq!(
+            scope(&["fabric", "--site-def", "s.yaml", "--scope", "dpf-installed"]),
+            Some(Scope::DpfInstalled)
+        );
         let err = parse(&["fabric", "--site-def", "s.yaml", "--scope", "underlay"])
             .err()
             .expect("refused");
         assert!(
-            err.to_string().contains("services") && err.to_string().contains("pre-dpu"),
+            ["services", "pre-dpu", "dpf-installed"]
+                .iter()
+                .all(|v| err.to_string().contains(v)),
             "{err}"
         );
         assert!(parse(&["config", "--site-def", "s.yaml", "--scope", "services"]).is_err());

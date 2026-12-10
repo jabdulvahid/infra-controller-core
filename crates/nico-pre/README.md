@@ -208,14 +208,15 @@ with the failing host named in its message. A BMC is
 not an `ssh` target: a check reaches its Redfish service by running `curl` on the host that can
 reach it, with the credentials on standard input.
 
-## The fabric checklist before the fabric is up
+## The fabric checklist by stage of the bring-up
 
-`nico-pre fabric` reads each segment's probe host over SSH. `--scope` runs the part that does not
-need the fabric, from the host you run it on, and reports the rest as deferred:
+`nico-pre fabric` reads each segment's probe host over SSH. `--scope` runs the checks of one stage
+and reports the rest as deferred:
 
 ```bash
-nico-pre fabric --site-def site.yaml --scope services   # DNS, NTP and the DHCP relay
-nico-pre fabric --site-def site.yaml --scope pre-dpu    # MTU, DNS and NTP on the admin segment
+nico-pre fabric --site-def site.yaml --scope services       # DNS, NTP and the DHCP relay
+nico-pre fabric --site-def site.yaml --scope pre-dpu        # MTU, DNS and NTP on the admin segment
+nico-pre fabric --site-def site.yaml --scope dpf-installed  # the DPF reachability checks
 ```
 
 - `services` is for the stage where no site controller is on the fabric yet. The admin segment is
@@ -223,15 +224,23 @@ nico-pre fabric --site-def site.yaml --scope pre-dpu    # MTU, DNS and NTP on th
   stated in the site definition.
 - `pre-dpu` is for a site controller's installed OS before its DPU is set up: run it on the
   controller. Only the admin segment is probed, from that host; the BMC segment is deferred.
+- `dpf-installed` is for the window after `setup.sh` phase 5b (the DPF operator installed) and
+  before Core (phase 6), for a site where the `dpf` decision is `Install`: `fabric.dpf.bfb-registry`
+  (the DPU's BMC and the DPU reach the BFB registry over HTTP) and `fabric.dpf.cluster-vip` (the
+  DPU reaches the endpoint it joins the DPU cluster at). Unlike the other two it probes from the
+  probe hosts the site definition states, not from this host, and it reads the cluster with
+  `kubectl` on a site controller. Before phase 5b nothing holds the VIP and there is no
+  `bfb-registry`, so these two cannot pass; a run without a scope leaves them out and reports
+  `deferred: needs --scope dpf-installed (after setup.sh phase 5b, before Core)`.
 - Every check outside the scope is reported as `deferred: outside --scope <name>`. A check
   named with `--only` that the scope leaves out is an error that says so; run without `--scope`
-  to include it.
-- A check that runs from this host needs its tool here, as on a probe host: `dig` for DNS,
+  to include it (the `dpf-installed` checks need that scope).
+- With `services` or `pre-dpu`, a check that runs from this host needs its tool here, as on a probe host: `dig` for DNS,
   `python3` for NTP and `ping` for the MTU.
 
 The checks that read a control-plane DPU (`fabric.default-route`, `fabric.bgp.sessions`,
 `fabric.bgp.leaf-password`, `fabric.evpn.peering`, `fabric.evpn.route-targets`,
-`fabric.bmc-segments.routes` and `fabric.uplinks.lldp`) are outside both scopes: they need the DPU on
+`fabric.bmc-segments.routes` and `fabric.uplinks.lldp`) are outside every scope: they need the DPU on
 the fabric. `fabric.bmc-segments.gateway` and `fabric.vip.return-path` read each site controller over
 SSH to its `hostName`; they need no probe host and nothing placed in a segment. They read the
 DPU's OS over `siteControllers[].dpuSsh`, as a user that can `sudo` `crictl` (FRR runs in the
