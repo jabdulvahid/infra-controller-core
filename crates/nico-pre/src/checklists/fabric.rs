@@ -824,38 +824,48 @@ pub(crate) const CHECKS: &[Check] = &[
         id: "fabric.dhcp.api-path",
         expected: "a relayed DHCP request from a probe host reaches the NICo DHCP server, and its hook reaches the NICo API",
         detail: "Reads: `serviceVips.dhcp`; each probe host the site definition states \
-                 (`hosts.probeHosts.admin`, `hosts.bmcProbeHost`) sends two DHCPDISCOVERs to \
-                 that address on UDP 67 with `python3` (standard library only; it uses source \
-                 port 67 when it may and any port when not), as a relay agent would: hops 1, a \
-                 relay address `giaddr` of `192.0.2.1` (TEST-NET-1, which no NICo segment has) and \
-                 Option 82, each from its own locally administered MAC. The hook calls the API, \
-                 the API refuses the request (\"No network segment defined for relay \
-                 addresses\") and the hook drops it, so no address is allocated and no interface \
-                 is created; nothing is sent back. The evidence is the `nico-dhcp` pod's log in \
-                 `nico-system`, read with `kubectl` on the first site controller that can list \
-                 the pods (its user needs a kubeconfig), cut to the lines that name the MACs: the \
-                 hook's \"Error getting info back from the machine discovery\" line carries the \
+                 (`hosts.probeHosts.admin`, `hosts.bmcProbeHost`) sends DHCPDISCOVERs to that \
+                 address on UDP 67 with `python3` (standard library only; it uses source port 67 \
+                 when it may and any port when not), as a relay agent would: hops 1 and Option \
+                 82, each from its own locally administered MAC. Two steps, which tell a DHCP \
+                 server the packet did not reach from one whose hook cannot reach the API. \
+                 Step 1: one packet whose vendor class (option 60) is not valid UTF-8. The hook \
+                 rejects it before it calls the API and logs \"Invalid UTF-8 byte string for \
+                 vendor_class\" at once; a new such line in the `nico-dhcp` pod's log in \
+                 `nico-system` (the count over two minutes, read with `kubectl` on the first \
+                 site controller that can list the pods, before and after the packet) shows it \
+                 reached the server. A probe host whose packet leaves no new line is reported \
+                 and goes no further. Step 2, for a probe host that reached the server: two \
+                 packets with a relay address `giaddr` of `192.0.2.1` (TEST-NET-1, which no NICo \
+                 segment has). The hook calls the API, the API refuses the request (\"No network \
+                 segment defined for relay addresses\") and the hook drops it, so no address is \
+                 allocated and no interface is created; nothing is sent back. The log is read, \
+                 waiting up to 15 seconds (the hook's API client waits up to 5 seconds for the \
+                 name and 5 for the connection) until each MAC has its line: the hook's \
+                 \"Error getting info back from the machine discovery\" line, which carries the \
                  API's gRPC status.\n\
-                 Pass: every packet's line carries a status that is not a failure to get through \
-                 (any but `Unavailable`, `DeadlineExceeded`, `Unauthenticated` or \
-                 `PermissionDenied`); observed `4 packets from 2 vantage points reached the DHCP \
-                 server at 10.10.126.194 and its hook reached the API (pod/nico-dhcp-68b588d8dc-7gkt2: \
+                 Pass: every probe host's first packet left a new line, and every second-step \
+                 packet's line carries a status that is not a failure to get through (any but \
+                 `Unavailable`, `DeadlineExceeded`, `Unauthenticated` or `PermissionDenied`); \
+                 observed `4 packets from 2 vantage points reached the DHCP server at \
+                 10.10.126.194 and its hook reached the API (pod/nico-dhcp-68b588d8dc-7gkt2: \
                  Internal Internal error: No network segment defined for relay addresses: \
                  [192.0.2.1]); logs read from sc1`.\n\
-                 Warn: one of a probe host's two packets was not logged by any pod (a lost \
-                 datagram is possible).\n\
-                 Fail: the hook logged the packet but could not reach the API (a transport, TLS or \
-                 timeout error, or one of the statuses above; observed names the probe host, the \
-                 pod and the error); neither packet of a probe host was logged (it never \
-                 reached the server; observed names the probe host and the VIP); or no \
-                 `nico-dhcp` pod exists. Fix: the DHCP pod's DNS, route, network policy or \
-                 certificate toward `nico-api`, the route from the probe host to the VIP on UDP 67 \
-                 (`fabric.vip.return-path`), or deploying Core.\n\
+                 Warn: one of a probe host's two second-step packets has no answer from the API \
+                 (a lost datagram is possible).\n\
+                 Fail: a probe host's first packet left no new line (it never reached the server; \
+                 observed names the probe host and the VIP; fix: the route from that probe host \
+                 to the VIP on UDP 67, `fabric.vip.return-path`, and that `nico-dhcp` runs); the \
+                 server received the packets but its hook could not reach the API (a transport, \
+                 TLS or timeout error in the line, one of the statuses above, or no line within \
+                 15 seconds; observed names the probe host, the pod and the error; fix: the DHCP \
+                 pod's DNS, route, network policy or certificate toward `nico-api`); or no \
+                 `nico-dhcp` pod exists.\n\
                  Skip: `serviceVips.dhcp` is an IPv6 address; no site controller or no probe host \
                  stated, a segment without one listed as deferred. Run without `--scope \
                  core-installed` it is deferred (before `setup.sh` phase 6 there is no DHCP \
-                 server). No controller that can run `kubectl`, or a probe host without `python3`, \
-                 is an error, not a pass.\n\
+                 server). No controller that can run `kubectl`, or a probe host without `python3` \
+                 or that cannot send its packets, is an error, not a pass.\n\
                  It does not show that a segment's own relay exists or is configured: the packet \
                  starts at the probe host, not in the segment, and a real segment's relay address \
                  would make NICo allocate. It shows the DHCP server, the hook and the API reach \
@@ -863,9 +873,11 @@ pub(crate) const CHECKS: &[Check] = &[
                  Test: the hook's log lines as they were captured on a running NICo (the API \
                  refusing a relay address; a request with an invalid vendor class); the lines for \
                  a hook that cannot get through written by hand; the sender run here against a \
-                 local socket to prove the packet it builds (relay fields, MAC, Option 82); the \
-                 whole check over a stand-in `ssh`, including a controller without `kubectl` \
-                 passed over for the next.",
+                 local socket in both modes to prove the packet it builds (relay fields, MAC, \
+                 Option 82, the vendor class); the whole check over a stand-in `ssh` that counts \
+                 the lines of step 1 and answers step 2, with each outcome (all reached, an API \
+                 that cannot be reached, a hook that logs no line, no packet reached, one probe \
+                 host not reached) and the order of the sends.",
         run: Some(dhcp_api_path::run),
     },
 ];

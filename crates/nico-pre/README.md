@@ -234,14 +234,18 @@ nico-pre fabric --site-def site.yaml --scope core-installed # the DHCP path to t
   `bfb-registry`, so these two cannot pass; a run without a scope leaves them out and reports
   `deferred: needs --scope dpf-installed (after setup.sh phase 5b, before Core)`.
 - `core-installed` is for after `setup.sh` phase 6, with Core deployed: `fabric.dhcp.api-path`.
-  Each probe host the site definition states sends two relayed DHCPDISCOVERs to `serviceVips.dhcp`
-  with `python3`, with a relay address no NICo segment has (`192.0.2.1`), so the NICo API refuses
-  them and nothing is allocated; then the `nico-dhcp` pod's log is read with `kubectl` on a site
-  controller. A gRPC status from the API in the log means the DHCP server's hook reached the API; a
-  transport or TLS error means it did not; no line means the packet never reached the server. The
-  check does not show that a segment's own relay is configured (that needs a packet from inside
-  the segment, or the switch). The probe host needs `python3`, and the controller a kubeconfig.
-  A run without a scope reports it as
+  Each probe host the site definition states sends relayed DHCPDISCOVERs to `serviceVips.dhcp`
+  with `python3`, in two steps. First one packet whose vendor class is not valid UTF-8: the NICo
+  DHCP hook rejects it at once, before it calls the API, and a new log line in the `nico-dhcp` pod
+  (read with `kubectl` on a site controller) shows it reached the server; a probe host whose packet
+  leaves no line is reported and goes no further. Then, for a probe host that reached the server,
+  two packets with a relay address no NICo segment has (`192.0.2.1`): the NICo API refuses them
+  and nothing is allocated. A gRPC status from the API in the log means the hook reached it; a
+  transport, TLS or timeout error, or no line within the hook's own timeouts, means it did not.
+  The two steps tell a packet that never reached the DHCP server from a hook that cannot reach the
+  API. The check does not show that a segment's own relay is configured (that needs a packet from
+  inside the segment, or the switch). The probe host needs `python3`, and the controller a
+  kubeconfig. A run without a scope reports it as
   `deferred: needs --scope core-installed (after setup.sh phase 6, with Core deployed)`.
 - Every check outside the scope is reported as `deferred: outside --scope <name>`. A check
   named with `--only` that the scope leaves out is an error that says so; run without `--scope`
