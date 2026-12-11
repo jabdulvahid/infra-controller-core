@@ -158,6 +158,37 @@ mentions a permission or a certificate gets a hint to log in again.
 one host faster. Without a `ControlPath` there is no socket to reuse. The tool does not set any of
 them, so your own choice stands.
 
+**A host that accepts only a password** (a control-plane DPU's OOB address, or a controller that
+allows no keys). The tool cannot type a password, but it can use a connection you opened. Open one
+connection to the host by hand, with the password, and keep it in the background as a control
+socket. Each command the tool then runs on that host reuses the socket and authenticates nothing,
+so `BatchMode=yes` does not stop it. Put the host in the `ssh_config` you pass with `--ssh-config`:
+
+```text
+Host dpu1
+    HostName 10.10.248.52
+    User ubuntu
+    PubkeyAuthentication no
+    PreferredAuthentications password
+    ControlMaster auto
+    ControlPath ~/.ssh/cm/%C
+    ControlPersist 2h
+```
+
+Open the connection once, from the host you run the tool on, and check that a command with no
+prompt works over it:
+
+```bash
+mkdir -p -m 700 ~/.ssh/cm
+ssh -F ./ssh_config -fN dpu1
+ssh -F ./ssh_config -o BatchMode=yes dpu1 'echo ok'
+```
+
+The first command asks for the password. `ControlPersist 2h` closes the socket two hours after its
+last use, so open it again for a later run. Anyone who can read the socket can run commands on the
+host as that user, so keep the `~/.ssh/cm` directory private, as above. A host whose connection is
+not open fails the check with an authentication error and is never prompted for.
+
 **Options.** `--ssh-config <FILE>` runs the command with that `ssh` config (`ssh -F`) instead of
 your own, so a site's jump-host entries can live in a file of their own. `--ssh-timeout <SECS>`
 sets `ConnectTimeout` (default 10). The tool only passes them on; it does not read the file.
