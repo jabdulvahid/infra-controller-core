@@ -104,7 +104,8 @@ from OpenSSH 8.7, so the tool reads the version from `ssh -V` first and adds it 
 later; an older `ssh` cannot have it in a config file, and nothing is passed to it. The tool passes
 no `IgnoreUnknown`, so the one in your own `ssh_config` applies. It puts `--` before the
 destination.
-It never reads, writes or changes `ssh_config` or `known_hosts`, and it returns the exact command
+The one exception is a host that wants a password, which the tool asks for (below). It never
+reads, writes or changes `ssh_config` or `known_hosts`, and it returns the exact command
 line it ran, which holds no secret sent on stdin (the command's own arguments are printed as given, so
 do not pass a secret as an argument), so a check can show it. A command that ran and failed is
 reported with its status. `ssh` ending with status 255 (no route, refused, authentication, an untrusted
@@ -124,11 +125,11 @@ and drops the variable that held it from the environment of `ssh`. What the remo
 is passed on as it is, so use commands that do not print their input.
 `{from: vault}` is not read by the tool.
 
-**What you prepare.** Because nothing may prompt, three things must already work when you run
-a checklist, from the host you run it on:
+**What you prepare.** Because nothing waits for a person except a password (below), three things
+must already work when you run a checklist, from the host you run it on:
 
-1. **Authentication without typing.** A key in `ssh-agent`, an unencrypted key file, or a
-   current Teleport login. A password or a key passphrase cannot be entered.
+1. **Authentication without typing**, except a password. A key in `ssh-agent`, an unencrypted key
+   file, or a current Teleport login. A key passphrase cannot be entered.
 2. **Known host keys.** An unknown host key fails with "Host key verification failed". Connect
    to each host once by hand, or set `StrictHostKeyChecking accept-new` for those hosts in your
    own `ssh_config`. The tool does not weaken host key checking.
@@ -158,36 +159,41 @@ mentions a permission or a certificate gets a hint to log in again.
 one host faster. Without a `ControlPath` there is no socket to reuse. The tool does not set any of
 them, so your own choice stands.
 
-**A host that accepts only a password** (a control-plane DPU's OOB address, or a controller that
-allows no keys). The tool cannot type a password, but it can use a connection you opened. Open one
-connection to the host by hand, with the password, and keep it in the background as a control
-socket. Each command the tool then runs on that host reuses the socket and authenticates nothing,
-so `BatchMode=yes` does not stop it. Put the host in the `ssh_config` you pass with `--ssh-config`:
+**A host that accepts only a password** (a control-plane node, a controller that allows no keys, a
+DPU's OOB address). The tool tries the host without a password first, as above. When the host
+answers that it wants one (`Permission denied (publickey,password)`, or `keyboard-interactive`),
+the tool asks for it and connects once more with it. Nothing goes in the site definition or in
+`ssh_config`: the host is named as for any other, usually a `Host` alias with a `ProxyJump`.
+The password comes from, in this order:
 
-```text
-Host dpu1
-    HostName 10.10.248.52
-    User ubuntu
-    PubkeyAuthentication no
-    PreferredAuthentications password
-    ControlMaster auto
-    ControlPath ~/.ssh/cm/%C
-    ControlPersist 2h
-```
+1. **What this run already has for the host.** A password is asked for once per host and kept in
+   memory until the run ends; it is never written to disk.
+2. **The host's variable**, for a run nobody attends. The name is `NICO_PRE_SSH_PASSWORD_` and the
+   host exactly as the tool gives it to `ssh` (the value in the site definition), upper-cased, with
+   every character that is not a letter or a digit written as `_`: `control22` is
+   `NICO_PRE_SSH_PASSWORD_CONTROL22`, `7.243.86.129` is `NICO_PRE_SSH_PASSWORD_7_243_86_129`, and
+   `nicouser@bmc-a.site1` is `NICO_PRE_SSH_PASSWORD_NICOUSER_BMC_A_SITE1`. Set it for the one command
+   (`env NICO_PRE_SSH_PASSWORD_CONTROL22=... nico-pre ...` puts the password in your shell history,
+   so read it from a file or a password manager instead). The tool removes these variables from the
+   environment of every program it starts.
+3. **A prompt on the terminal**, `Password for control22:`, with what you type hidden. It is
+   written to the terminal, not to standard output, so a JSON report is not touched. When the user
+   of the host is the same as for a host typed before, pressing Enter takes that password. With no
+   terminal and no variable the check reports that the host wants a password and names the variable
+   that would serve.
 
-Open the connection once, from the host you run the tool on, and check that a command with no
-prompt works over it:
+The password is tried once per connection. One the host refuses is reported ("was not accepted"),
+dropped, and not retried, because a BMC or an OOB controller may lock the account after a few
+failures; the next command to that host asks again.
 
-```bash
-mkdir -p -m 700 ~/.ssh/cm
-ssh -F ./ssh_config -fN dpu1
-ssh -F ./ssh_config -o BatchMode=yes dpu1 'echo ok'
-```
-
-The first command asks for the password. `ControlPersist 2h` closes the socket two hours after its
-last use, so open it again for a later run. Anyone who can read the socket can run commands on the
-host as that user, so keep the `~/.ssh/cm` directory private, as above. A host whose connection is
-not open fails the check with an authentication error and is never prompted for.
+It needs OpenSSH 8.4 or later on the host you run the tool on (older versions ask on the terminal
+whatever they are told, and the check reports why it did not ask). It answers a prompt that asks
+for a password and nothing else: a key passphrase, a one-time code, and the question whether to
+trust an unknown host key are not answered, so those still fail as in "What you prepare". The
+password is given to `ssh` through the environment of that one `ssh` process and never in an
+argument, so it is not in the process list; the same user, and root, can read the environment of a
+running process. It applies to the host the tool connects to: a password for a jump host in
+`ProxyJump`, and for the later hops of a command that goes through several hosts, is not handled.
 
 **Options.** `--ssh-config <FILE>` runs the command with that `ssh` config (`ssh -F`) instead of
 your own, so a site's jump-host entries can live in a file of their own. `--ssh-timeout <SECS>`

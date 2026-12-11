@@ -47,6 +47,7 @@ mod setup_cmd;
 mod sitedef;
 mod sitedef_template;
 mod sizing;
+mod sshauth;
 mod template;
 mod toml_keys;
 
@@ -263,6 +264,11 @@ fn layout(width: Option<usize>, verbose: bool) -> report::Layout {
 }
 
 fn main() -> std::process::ExitCode {
+    // `ssh` starts this program to ask it for a password (`SSH_ASKPASS`); the runner marks that
+    // one `ssh` with the value. Answer and end, before anything else.
+    if let Some(password) = std::env::var_os(sshauth::HELPER_VALUE) {
+        return sshauth::askpass(std::env::args_os().nth(1).as_deref(), &password);
+    }
     // A usage error is a tool failure (3), not "a check blocks" (2), which clap's own
     // exit status would say; help and version output stay exit 0.
     let cli = match Cli::try_parse_from(expand_alias(std::env::args_os())) {

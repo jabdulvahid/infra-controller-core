@@ -24,6 +24,11 @@
 //! adds the options that keep its own connection from waiting on a person (`BatchMode`,
 //! `ConnectTimeout`, keepalives), on the command line of each run.
 //!
+//! A host that accepts only a password is the one case where a person is waited on, and then only
+//! as the runner decides, not `ssh`: the first connection fails, the message says the host wants
+//! a password, and the runner connects once more with the password from [`crate::sshauth`]. The
+//! password reaches `ssh` through `SSH_ASKPASS`, never in an argument.
+//!
 //! A command that has to be run from another host in turn (a site controller reached from the
 //! staging host, then a DPU reached from the controller) goes through [`Runner::run_via`]. Prefer
 //! `ProxyJump` in `ssh_config` where it can reach the host directly: one connection, the keys of
@@ -51,6 +56,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use std::{fmt, thread};
+
+use crate::secrets::Secret;
+use crate::sshauth::{self, Credentials};
 
 /// Where a command runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,6 +246,13 @@ const VERSION_CAP: usize = 4096;
 /// The longest a command may be given: a day.
 const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// What one connection needs to answer a password prompt: the helper `ssh` starts, and the
+/// password it prints.
+struct PasswordAuth<'a> {
+    helper: &'a Path,
+    secret: &'a Secret,
+}
+
 /// Runs commands on a [`Target`]. Cheap to build; one per run of a checklist.
 #[derive(Debug, Clone)]
 pub(crate) struct Runner {
@@ -251,6 +266,13 @@ pub(crate) struct Runner {
     extra_env: Vec<(String, String)>,
     /// Whether the local `ssh` has the `StdinNull` option, found out the first time it is needed.
     stdin_null: OnceLock<bool>,
+    /// Whether the local `ssh` can be made to ask for a password through `SSH_ASKPASS` even on a
+    /// terminal (`SSH_ASKPASS_REQUIRE`, OpenSSH 8.4 and later), found out the first time it is
+    /// needed.
+    askpass_force: OnceLock<bool>,
+    /// The passwords of the hosts that want one. Shared by the clones of a runner, so a password
+    /// asked for once is not asked for again.
+    credentials: Arc<Credentials>,
 }
 
 impl Default for Runner {
@@ -264,6 +286,8 @@ impl Default for Runner {
             env_remove: Vec::new(),
             extra_env: Vec::new(),
             stdin_null: OnceLock::new(),
+            askpass_force: OnceLock::new(),
+            credentials: Arc::default(),
         }
     }
 }
@@ -322,6 +346,13 @@ impl Runner {
         self
     }
 
+    /// Where a test's passwords come from, instead of nowhere.
+    #[cfg(test)]
+    pub(crate) fn with_password_source(mut self, source: Arc<dyn sshauth::Source>) -> Self {
+        self.credentials = Arc::new(Credentials::new(source));
+        self
+    }
+
     /// Runs `argv` on `target`, feeding `stdin` to it when given.
     pub(crate) fn run(
         &self,
@@ -342,6 +373,11 @@ impl Runner {
     /// Runs the program `argv` names, as it is given. `expect_report` is whether the remote shell
     /// reports the command's status at the end of stderr, as [`wrap_remote`] has it do; a result
     /// without the report is then an error.
+    ///
+    /// Over `ssh` it first connects without waiting on a person. A host that wants a password is
+    /// connected to once more with one, as [`sshauth`] says; a host this run has the password of
+    /// is connected to with it at once. The password is tried once: one the host refuses is
+    /// dropped and reported, not retried, since an account may lock after a few failures.
     fn run_command(
         &self,
         target: &Target,
@@ -349,10 +385,98 @@ impl Runner {
         stdin: Option<&[u8]>,
         expect_report: bool,
     ) -> Result<Output, RunError> {
+        let Target::Ssh(destination) = target else {
+            return self.run_attempt(target, argv, stdin, expect_report, None);
+        };
+        if let Some(secret) = self.credentials.cached(destination) {
+            return self.run_with_password(target, argv, stdin, expect_report, &secret);
+        }
+        let stderr = match self.run_attempt(target, argv, stdin, expect_report, None) {
+            Err(RunError::Ssh { stderr, .. }) if sshauth::needs_password(&stderr) => stderr,
+            other => return other,
+        };
+        let ssh_failed = |why: String| RunError::Ssh {
+            destination: destination.clone(),
+            stderr: format!("{}\n{why}", stderr.trim_end()),
+        };
+        // Before a person is asked for what cannot be used.
+        let deadline = Instant::now() + self.timeout;
+        if !self.ssh_has_askpass_force(deadline) {
+            return Err(ssh_failed(format!(
+                "nico-pre: {destination} wants a password, and entering one needs OpenSSH 8.4 or \
+                 later on this host"
+            )));
+        }
+        let Some(secret) = self
+            .credentials
+            .obtain(destination, || self.ssh_user(destination))
+        else {
+            return Err(ssh_failed(format!(
+                "nico-pre: {destination} wants a password: set {} or run on a terminal",
+                sshauth::variable_for(destination)
+            )));
+        };
+        self.run_with_password(target, argv, stdin, expect_report, &secret)
+    }
+
+    /// One connection that answers the password prompt with `secret`.
+    fn run_with_password(
+        &self,
+        target: &Target,
+        argv: &[&str],
+        stdin: Option<&[u8]>,
+        expect_report: bool,
+        secret: &Secret,
+    ) -> Result<Output, RunError> {
+        let Target::Ssh(destination) = target else {
+            return self.run_attempt(target, argv, stdin, expect_report, None);
+        };
+        let ssh_failed = |why: String| RunError::Ssh {
+            destination: destination.clone(),
+            stderr: why,
+        };
+        // The helper is this program, started again by `ssh`.
+        let Ok(helper) = std::env::current_exe() else {
+            return Err(ssh_failed(
+                "nico-pre: cannot tell where this program is, to give `ssh` the password"
+                    .to_string(),
+            ));
+        };
+        let auth = PasswordAuth {
+            helper: &helper,
+            secret,
+        };
+        match self.run_attempt(target, argv, stdin, expect_report, Some(&auth)) {
+            Err(RunError::Ssh { stderr, .. }) if sshauth::needs_password(&stderr) => {
+                self.credentials.forget(destination);
+                Err(ssh_failed(format!(
+                    "{}\nnico-pre: the password for {destination} was not accepted; it was tried \
+                     once and is not kept",
+                    stderr.trim_end()
+                )))
+            }
+            other => other,
+        }
+    }
+
+    /// One run of the program, with `auth` to answer a password prompt where it is given.
+    fn run_attempt(
+        &self,
+        target: &Target,
+        argv: &[&str],
+        stdin: Option<&[u8]>,
+        expect_report: bool,
+        auth: Option<&PasswordAuth<'_>>,
+    ) -> Result<Output, RunError> {
         // One deadline for everything this run does, the `ssh -V` that may come first included.
         let started = Instant::now();
-        let (program, args, destination) =
-            self.command_for(target, argv, stdin.is_some(), started + self.timeout)?;
+        let (program, args, destination) = self.command_for(
+            target,
+            argv,
+            stdin.is_some(),
+            started + self.timeout,
+            auth.is_some(),
+        )?;
         let command_line = display_command(&program, &args);
 
         // The `ssh -V` before it may have used the time: no client is started after the deadline.
@@ -365,6 +489,13 @@ impl Runner {
 
         let mut command = Command::new(&program);
         self.set_env(&mut command);
+        if let Some(auth) = auth {
+            // For this one `ssh`: it starts the helper, which inherits these and prints the value.
+            command
+                .env("SSH_ASKPASS", auth.helper)
+                .env("SSH_ASKPASS_REQUIRE", "force")
+                .env(sshauth::HELPER_VALUE, auth.secret.expose());
+        }
         command
             .args(&args)
             .stdout(Stdio::piped())
@@ -473,24 +604,37 @@ impl Runner {
 
     /// The arguments of the `ssh` command that runs `remote` on `destination`. `config` is the
     /// file named for this run, passed only where it is given: a path on this host means nothing
-    /// on another one. `stdin_null_no` is whether to add `StdinNull=no`.
+    /// on another one. `stdin_null_no` is whether to add `StdinNull=no`. `password` is whether
+    /// the connection answers a password prompt, through the helper: `BatchMode` is then off,
+    /// since it would keep `ssh` from asking, and `ssh` is held to the password methods and to
+    /// one try.
     fn ssh_args(
         &self,
         destination: &str,
         remote: &[&str],
         config: Option<&Path>,
         stdin_null_no: bool,
+        password: bool,
     ) -> Result<Vec<OsString>, RunError> {
         check_destination(destination)?;
         // `-T`: no terminal, whatever the config says (`RequestTTY force`). On a terminal the
         // remote side would echo what the runner sends on stdin back into the captured output.
         let mut args: Vec<OsString> = vec!["-T".into()];
         let mut options = vec![
-            "BatchMode=yes".to_string(),
+            if password {
+                "BatchMode=no"
+            } else {
+                "BatchMode=yes"
+            }
+            .to_string(),
             format!("ConnectTimeout={}", self.connect_timeout_secs),
             "ServerAliveInterval=15".to_string(),
             "ServerAliveCountMax=3".to_string(),
         ];
+        if password {
+            options.push("NumberOfPasswordPrompts=1".to_string());
+            options.push("PreferredAuthentications=password,keyboard-interactive".to_string());
+        }
         if stdin_null_no {
             // A host block with `StdinNull yes` would have `ssh` ignore the input.
             options.push("StdinNull=no".to_string());
@@ -545,7 +689,7 @@ impl Runner {
             // `StdinNull=no` is not added: the `ssh` that runs this is on another host, and its
             // version is not known.
             inner.extend(
-                self.ssh_args(hop, &refs, None, false)?
+                self.ssh_args(hop, &refs, None, false, false)?
                     .iter()
                     .map(|a| a.to_string_lossy().into_owned()),
             );
@@ -577,6 +721,42 @@ impl Runner {
                 .iter()
                 .any(|text| has_stdin_null(text))
         })
+    }
+
+    /// Whether the local `ssh` is OpenSSH 8.4 or later, which has `SSH_ASKPASS_REQUIRE`: an older
+    /// one asks on the terminal even when told of a helper, and would wait there. One whose
+    /// version cannot be read by `deadline` is treated as not having it.
+    fn ssh_has_askpass_force(&self, deadline: Instant) -> bool {
+        *self.askpass_force.get_or_init(|| {
+            self.ssh_version(deadline)
+                .iter()
+                .any(|text| openssh_at_least(text, (8, 4)))
+        })
+    }
+
+    /// The user `ssh` would log in as to `destination`: the one it names, else the one
+    /// `ssh -G` resolves from the config. `None` where that cannot be told.
+    fn ssh_user(&self, destination: &str) -> Option<String> {
+        if let Some((user, _)) = destination.split_once('@') {
+            return Some(user.to_string());
+        }
+        check_destination(destination).ok()?;
+        let mut command = Command::new(&self.ssh_program);
+        self.set_env(&mut command);
+        if let Some(config) = &self.ssh_config {
+            command.arg("-F").arg(config);
+        }
+        let output = command
+            .args(["-G", "--", destination])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .find_map(|line| line.strip_prefix("user "))
+            .map(|user| user.trim().to_string())
+            .filter(|user| !user.is_empty())
     }
 
     /// What `ssh -V` prints, in an environment without the variables the runner withholds from
@@ -622,6 +802,10 @@ impl Runner {
         for name in &self.env_remove {
             command.env_remove(name);
         }
+        // The passwords the operator set for hosts are for this tool, not for what it starts.
+        for name in sshauth::withheld(std::env::vars_os().map(|(name, _)| name)) {
+            command.env_remove(name);
+        }
     }
 
     /// The program, its arguments and, for `ssh`, the destination.
@@ -631,6 +815,7 @@ impl Runner {
         argv: &[&str],
         with_stdin: bool,
         deadline: Instant,
+        password: bool,
     ) -> Result<(OsString, Vec<OsString>, Option<String>), RunError> {
         let Some((first, rest)) = argv.split_first() else {
             return Err(RunError::Invalid("no command to run".to_string()));
@@ -643,8 +828,13 @@ impl Runner {
             )),
             Target::Ssh(destination) => {
                 let stdin_null_no = with_stdin && self.ssh_has_stdin_null(deadline);
-                let args =
-                    self.ssh_args(destination, argv, self.ssh_config.as_deref(), stdin_null_no)?;
+                let args = self.ssh_args(
+                    destination,
+                    argv,
+                    self.ssh_config.as_deref(),
+                    stdin_null_no,
+                    password,
+                )?;
                 Ok((self.ssh_program.clone(), args, Some(destination.clone())))
             }
         }
@@ -713,20 +903,23 @@ fn rfind(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// Whether the output of `ssh -V` has a line that names OpenSSH 8.7 or later, the first with
 /// `StdinNull`: `OpenSSH_9.6p1, OpenSSL 3.0.13`.
 fn has_stdin_null(version: &str) -> bool {
-    version.lines().any(line_has_stdin_null)
+    openssh_at_least(version, (8, 7))
 }
 
-fn line_has_stdin_null(line: &str) -> bool {
-    let Some(rest) = line.trim_start().strip_prefix("OpenSSH_") else {
-        return false;
-    };
-    let mut numbers = rest
-        .split(|c: char| !c.is_ascii_digit())
-        .map(|n| n.parse::<u32>());
-    match (numbers.next(), numbers.next()) {
-        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) >= (8, 7),
-        _ => false,
-    }
+/// Whether the output of `ssh -V` has a line that names OpenSSH `(major, minor)` or later.
+fn openssh_at_least(version: &str, least: (u32, u32)) -> bool {
+    version.lines().any(|line| {
+        let Some(rest) = line.trim_start().strip_prefix("OpenSSH_") else {
+            return false;
+        };
+        let mut numbers = rest
+            .split(|c: char| !c.is_ascii_digit())
+            .map(|n| n.parse::<u32>());
+        match (numbers.next(), numbers.next()) {
+            (Some(Ok(major)), Some(Ok(minor))) => (major, minor) >= least,
+            _ => false,
+        }
+    })
 }
 
 /// The status the remote shell reported at the end of `tail`, when it did.
@@ -1564,6 +1757,283 @@ mod tests {
             "{:?}",
             out.stdout_text()
         );
+    }
+
+    /// What one call of the stand-in `ssh` of [`password_host`] saw: its arguments, and the two
+    /// variables a password connection is given.
+    struct Call {
+        args: String,
+        require: String,
+        value: String,
+    }
+
+    /// A stand-in `ssh` for a host that wants a password. It answers `-V` with `version` and `-G`
+    /// with the user `nicouser`; a connection given the password `accepted` through the helper's
+    /// variable succeeds, any other fails with `refusal`. Each connection is logged in `log`.
+    fn password_host(
+        dir: &Path,
+        version: &str,
+        accepted: &str,
+        refusal: &str,
+    ) -> (PathBuf, PathBuf) {
+        let log = dir.join("calls");
+        let body = r#"
+[ "$1" = -V ] && { echo 'VERSION' >&2; exit 0; }
+[ "$1" = -G ] && { echo 'user nicouser'; exit 0; }
+printf '%s|%s|%s\n' "$*" "${SSH_ASKPASS_REQUIRE:-}" "${NICO_PRE_ASKPASS_VALUE:-}" >> 'LOG'
+if [ "${NICO_PRE_ASKPASS_VALUE:-}" = 'ACCEPTED' ]; then echo hello; REPORT; else echo 'REFUSAL' >&2; exit 255; fi"#
+            .replace("VERSION", version)
+            .replace("LOG", &log.to_string_lossy())
+            .replace("ACCEPTED", accepted)
+            .replace("REFUSAL", refusal)
+            .replace("REPORT", &report(0));
+        (fake_ssh(dir, &body), log)
+    }
+
+    const WANTS_PASSWORD: &str = "h: Permission denied (publickey,password).";
+
+    /// The connections the stand-in `ssh` took, in order.
+    fn calls(log: &Path) -> Vec<Call> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                let mut parts = line.splitn(3, '|');
+                Call {
+                    args: parts.next().unwrap().to_string(),
+                    require: parts.next().unwrap().to_string(),
+                    value: parts.next().unwrap().to_string(),
+                }
+            })
+            .collect()
+    }
+
+    fn password_runner(ssh: &Path, source: &Arc<crate::sshauth::Scripted>) -> Runner {
+        Runner::default()
+            .with_ssh_program(ssh)
+            .with_password_source(source.clone())
+    }
+
+    /// A host that wants a password is connected to silently first, then once with the password,
+    /// which is asked for once, handed over the helper and not in the arguments, and remembered:
+    /// the next command goes straight to the password connection.
+    #[test]
+    fn a_host_that_wants_a_password_is_asked_once_and_remembered() {
+        use crate::sshauth::Scripted;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ssh, log) = password_host(dir.path(), "OpenSSH_9.6p1", "hunter2", WANTS_PASSWORD);
+        let source = Scripted::new(&[], &["hunter2"]);
+        let runner = password_runner(&ssh, &source);
+        let target = Target::Ssh("control22".to_string());
+
+        let out = runner.run(&target, &["true"], None).unwrap();
+        assert_eq!(out.stdout_text().trim(), "hello");
+        assert!(
+            !out.command_line.contains("hunter2"),
+            "{}",
+            out.command_line
+        );
+        let seen = calls(&log);
+        assert_eq!(
+            seen.len(),
+            2,
+            "one silent connection, one with the password"
+        );
+        assert!(seen[0].args.contains("BatchMode=yes"), "{}", seen[0].args);
+        assert!(seen[0].value.is_empty() && seen[0].require.is_empty());
+        for option in [
+            "BatchMode=no",
+            "NumberOfPasswordPrompts=1",
+            "PreferredAuthentications=password,keyboard-interactive",
+        ] {
+            assert!(seen[1].args.contains(option), "{option}: {}", seen[1].args);
+        }
+        assert!(!seen[1].args.contains("BatchMode=yes"), "{}", seen[1].args);
+        assert_eq!(seen[1].require, "force");
+        assert_eq!(seen[1].value, "hunter2");
+        assert!(!seen[1].args.contains("hunter2"), "never in an argument");
+        assert_eq!(source.asked(), ["Password for control22: "]);
+
+        // The next command, and one through `run_via`, go straight to the password connection.
+        runner.run(&target, &["true"], None).unwrap();
+        runner.run_via(&["control22"], &["true"], None).unwrap();
+        let seen = calls(&log);
+        assert_eq!(seen.len(), 4, "no silent connection again");
+        assert!(seen[2..].iter().all(|c| c.args.contains("BatchMode=no")));
+        assert_eq!(source.asked().len(), 1, "asked once");
+    }
+
+    /// The host's variable is used and the person is not asked.
+    #[test]
+    fn the_variable_of_the_host_stands_in_for_the_prompt() {
+        use crate::sshauth::Scripted;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ssh, log) = password_host(dir.path(), "OpenSSH_9.6p1", "hunter2", WANTS_PASSWORD);
+        let source = Scripted::new(&[("NICO_PRE_SSH_PASSWORD_7_243_86_129", "hunter2")], &[]);
+        let runner = password_runner(&ssh, &source);
+        let out = runner
+            .run(&Target::Ssh("7.243.86.129".to_string()), &["true"], None)
+            .unwrap();
+        assert_eq!(out.stdout_text().trim(), "hello");
+        assert!(source.asked().is_empty());
+        assert_eq!(calls(&log).len(), 2);
+    }
+
+    /// With no variable and nobody to ask, the failure says which variable would have served, and
+    /// nothing is tried a second time.
+    #[test]
+    fn with_no_password_to_give_the_failure_names_the_variable() {
+        use crate::sshauth::Scripted;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ssh, log) = password_host(dir.path(), "OpenSSH_9.6p1", "hunter2", WANTS_PASSWORD);
+        let source = Scripted::new(&[], &[]);
+        let err = password_runner(&ssh, &source)
+            .run(&Target::Ssh("bmc-a.site1".to_string()), &["true"], None)
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(matches!(err, RunError::Ssh { .. }), "{text}");
+        assert!(text.contains("NICO_PRE_SSH_PASSWORD_BMC_A_SITE1"), "{text}");
+        assert!(
+            text.contains("Permission denied"),
+            "ssh's own message stays: {text}"
+        );
+        assert_eq!(calls(&log).len(), 1);
+    }
+
+    /// A password the host refuses is tried once, reported, and dropped: the next command asks
+    /// again.
+    #[test]
+    fn a_refused_password_is_tried_once_and_dropped() {
+        use crate::sshauth::Scripted;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ssh, log) = password_host(dir.path(), "OpenSSH_9.6p1", "hunter2", WANTS_PASSWORD);
+        let source = Scripted::new(&[], &["wrong", "hunter2"]);
+        let runner = password_runner(&ssh, &source);
+        let target = Target::Ssh("control22".to_string());
+
+        let err = runner.run(&target, &["true"], None).unwrap_err();
+        assert!(err.to_string().contains("was not accepted"), "{err}");
+        assert!(!err.to_string().contains("wrong"), "{err}");
+        assert_eq!(
+            calls(&log).len(),
+            2,
+            "the silent connection and one try, no retry"
+        );
+
+        let out = runner.run(&target, &["true"], None).unwrap();
+        assert_eq!(out.stdout_text().trim(), "hello");
+        assert_eq!(source.asked().len(), 2, "asked again");
+        assert_eq!(calls(&log).len(), 4);
+    }
+
+    /// A password typed for a user is offered for the next host of that user, whether the user is
+    /// in the destination or comes from the config (`ssh -G`), and not for another user.
+    #[test]
+    fn a_typed_password_is_offered_for_the_next_host_of_the_same_user() {
+        use crate::sshauth::Scripted;
+
+        let pairs = [
+            ("nicouser@control22", "nicouser@control33"),
+            ("control22", "control33"),
+        ];
+        for (first, second) in pairs {
+            let dir = tempfile::tempdir().unwrap();
+            let (ssh, _) = password_host(dir.path(), "OpenSSH_9.6p1", "hunter2", WANTS_PASSWORD);
+            let source = Scripted::new(&[], &["hunter2", "", ""]);
+            let runner = password_runner(&ssh, &source);
+            runner
+                .run(&Target::Ssh(first.to_string()), &["true"], None)
+                .unwrap();
+            let out = runner
+                .run(&Target::Ssh(second.to_string()), &["true"], None)
+                .unwrap();
+            assert_eq!(out.stdout_text().trim(), "hello", "{first} {second}");
+            let asked = source.asked();
+            assert_eq!(
+                asked[1],
+                format!("Password for {second} (Enter = the one typed for {first}): ")
+            );
+
+            // Another user is not offered it, and the empty answer is then no password.
+            let err = runner
+                .run(&Target::Ssh("other@control44".to_string()), &["true"], None)
+                .unwrap_err();
+            assert_eq!(source.asked()[2], "Password for other@control44: ");
+            assert!(err.to_string().contains("wants a password"), "{err}");
+        }
+    }
+
+    /// An `ssh` older than 8.4 would ask on the terminal whatever it is told, so nothing is asked
+    /// and the failure says why; the same where the version cannot be read.
+    #[test]
+    fn an_ssh_that_cannot_be_given_the_password_is_not_asked_for_one() {
+        use crate::sshauth::Scripted;
+
+        for version in ["OpenSSH_8.2p1, OpenSSL 1.1.1", "Dropbear v2022.83", ""] {
+            let dir = tempfile::tempdir().unwrap();
+            let (ssh, log) = password_host(dir.path(), version, "hunter2", WANTS_PASSWORD);
+            let source = Scripted::new(&[], &["hunter2"]);
+            let err = password_runner(&ssh, &source)
+                .run(&Target::Ssh("control22".to_string()), &["true"], None)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("OpenSSH 8.4"),
+                "{version:?}: {err}"
+            );
+            assert!(source.asked().is_empty(), "{version:?}");
+            assert_eq!(calls(&log).len(), 1, "{version:?}");
+        }
+    }
+
+    /// OpenSSH 8.4 is the first that can be made to ask for a password through the helper: it and
+    /// every later one are given the password, the one before is not.
+    #[test]
+    fn openssh_8_4_and_later_are_given_the_password() {
+        use crate::sshauth::Scripted;
+
+        for (version, given) in [
+            ("OpenSSH_8.3p1, OpenSSL 1.1.1", false),
+            ("OpenSSH_8.4p1, OpenSSL 1.1.1", true),
+            ("OpenSSH_8.9p1 Ubuntu-3ubuntu0.10, OpenSSL 3.0.2", true),
+            ("OpenSSH_10.0p2, OpenSSL 3.5.0", true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (ssh, _) = password_host(dir.path(), version, "hunter2", WANTS_PASSWORD);
+            let source = Scripted::new(&[], &["hunter2"]);
+            let out = password_runner(&ssh, &source).run(
+                &Target::Ssh("control22".to_string()),
+                &["true"],
+                None,
+            );
+            assert_eq!(out.is_ok(), given, "{version}: {out:?}");
+        }
+    }
+
+    /// Only a host that wants a password gets one: a host key, a refused connection, and a host
+    /// that lists only keys end as they did, with nobody asked.
+    #[test]
+    fn a_failure_that_is_not_a_password_is_not_met_with_a_prompt() {
+        use crate::sshauth::Scripted;
+
+        for refusal in [
+            "Host key verification failed.",
+            "ssh: connect to host h port 22: Connection refused",
+            "h: Permission denied (publickey).",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (ssh, log) = password_host(dir.path(), "OpenSSH_9.6p1", "hunter2", refusal);
+            let source = Scripted::new(&[], &["hunter2"]);
+            let err = password_runner(&ssh, &source)
+                .run(&Target::Ssh("control22".to_string()), &["true"], None)
+                .unwrap_err();
+            assert!(err.to_string().contains(refusal), "{err}");
+            assert!(source.asked().is_empty(), "{refusal}");
+            assert_eq!(calls(&log).len(), 1, "{refusal}");
+        }
     }
 
     /// Quoting leaves plain words alone and makes anything else one word.
