@@ -104,8 +104,9 @@ from OpenSSH 8.7, so the tool reads the version from `ssh -V` first and adds it 
 later; an older `ssh` cannot have it in a config file, and nothing is passed to it. The tool passes
 no `IgnoreUnknown`, so the one in your own `ssh_config` applies. It puts `--` before the
 destination.
-The one exception is a host that wants a password, which the tool asks for (below). It never
-reads, writes or changes `ssh_config` or `known_hosts`, and it returns the exact command
+The exceptions are a host that wants a password and a host whose key is not known, which the tool
+asks about (below). It never reads or changes `ssh_config`, changes `known_hosts` only to add a
+key you said to trust, and it returns the exact command
 line it ran, which holds no secret sent on stdin (the command's own arguments are printed as given, so
 do not pass a secret as an argument), so a check can show it. A command that ran and failed is
 reported with its status. `ssh` ending with status 255 (no route, refused, authentication, an untrusted
@@ -130,9 +131,10 @@ must already work when you run a checklist, from the host you run it on:
 
 1. **Authentication without typing**, except a password. A key in `ssh-agent`, an unencrypted key
    file, or a current Teleport login. A key passphrase cannot be entered.
-2. **Known host keys.** An unknown host key fails with "Host key verification failed". Connect
-   to each host once by hand, or set `StrictHostKeyChecking accept-new` for those hosts in your
-   own `ssh_config`. The tool does not weaken host key checking.
+2. **Known host keys**, or someone to ask. The tool asks you to trust a host key it does not know
+   (below); with no terminal and no `--accept-new-host-keys` it fails with the host's fingerprint
+   and what to do. Connecting to the host once by hand also works. The tool does not weaken host
+   key checking.
 3. **No interactive step on a jump host**, such as a one-time code asked on every connection.
 
 The account you log in as on each host the command runs on (the destination and every `--via`
@@ -188,16 +190,41 @@ failures; the next command to that host asks again.
 
 It needs OpenSSH 8.4 or later on the host you run the tool on (older versions ask on the terminal
 whatever they are told, and the check reports why it did not ask). It answers a prompt that asks
-for a password and nothing else: a key passphrase, a one-time code, and the question whether to
-trust an unknown host key are not answered, so those still fail as in "What you prepare". The
+for a password and nothing else: a key passphrase and a one-time code are not answered, so those
+still fail as in "What you prepare" (an unknown host key is asked about before the password, as
+below). The
 password is given to `ssh` through the environment of that one `ssh` process and never in an
 argument, so it is not in the process list; the same user, and root, can read the environment of a
 running process. It applies to the host the tool connects to: a password for a jump host in
 `ProxyJump`, and for the later hops of a command that goes through several hosts, is not handled.
 
+**A host whose key is not known.** The first connection fails with "Host key verification failed".
+The tool then reads the host's key with a connection that authenticates nothing and runs nothing
+(`ssh -N`, with checking off and the key written to a private file, using the same `--ssh-config`
+so a jump host applies), shows its fingerprint and asks:
+
+```text
+The host key of control22 is not known (ED25519 SHA256:...).
+Trust it and add it to known_hosts? [y/N, a = yes for every host left in this run]
+```
+
+`y` adds exactly the key that was shown to the first file of `UserKnownHostsFile` (what `ssh -G`
+reports; `~/.ssh/known_hosts` by default), created private if it does not exist, so later runs and
+plain `ssh` trust it too, and the command then runs. `a` does the same and trusts every host left in
+this run without asking, printing each fingerprint as it goes. Anything else refuses the host: its
+checks fail, and it is not asked about again in the run. The question is written to the terminal,
+not to standard output. Compare the fingerprint with one you trust before you answer where you can;
+trusting a key on first sight protects you only if the network was clean at that moment.
+
+`--accept-new-host-keys` answers yes without asking, for a run nobody attends: each new key is added
+to `known_hosts` and its fingerprint printed on standard error. With no terminal and no flag, nothing
+is trusted. A key that has *changed* is never offered, with or without the flag: the check fails,
+and you look into why before changing `known_hosts` yourself.
+
 **Options.** `--ssh-config <FILE>` runs the command with that `ssh` config (`ssh -F`) instead of
 your own, so a site's jump-host entries can live in a file of their own. `--ssh-timeout <SECS>`
-sets `ConnectTimeout` (default 10). The tool only passes them on; it does not read the file.
+sets `ConnectTimeout` (default 10). `--accept-new-host-keys` is described above. The tool only
+passes the first two on; it does not read the file.
 
 **Trying it by hand.** `nico-pre run` runs one command on a host through the same runner, so you
 can check that your `ssh` setup works before a checklist depends on it:

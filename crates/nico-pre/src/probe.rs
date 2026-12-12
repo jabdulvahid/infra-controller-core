@@ -192,12 +192,21 @@ pub(crate) struct SshOptions {
     /// and by checklists once one runs commands on other hosts
     #[arg(long, value_name = "SECS")]
     pub(crate) ssh_timeout: Option<u32>,
+    /// Trust the host key of a host that is not in `known_hosts` without asking: the key is added
+    /// to `known_hosts` and its fingerprint printed. A key that changed is still refused. Without
+    /// this the tool asks on the terminal, and fails where there is none
+    #[arg(long)]
+    pub(crate) accept_new_host_keys: bool,
 }
 
 impl SshOptions {
     /// The runner these options describe.
     pub(crate) fn runner(&self) -> Runner {
-        Runner::from_options(self.ssh_config.clone(), self.ssh_timeout)
+        Runner::from_options(
+            self.ssh_config.clone(),
+            self.ssh_timeout,
+            self.accept_new_host_keys,
+        )
     }
 }
 
@@ -240,8 +249,8 @@ pub(crate) fn with_test_runner<T>(runner: Runner, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// The most of the output of `ssh -V` that is read.
-const VERSION_CAP: usize = 4096;
+/// The most of the output of a short `ssh` command (`-V`, `-G`) that is read.
+const OUTPUT_CAP: usize = 64 * 1024;
 
 /// The longest a command may be given: a day.
 const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
@@ -273,6 +282,11 @@ pub(crate) struct Runner {
     /// The passwords of the hosts that want one. Shared by the clones of a runner, so a password
     /// asked for once is not asked for again.
     credentials: Arc<Credentials>,
+    /// `ssh-keygen`, which prints the fingerprint of a host key the person is asked to trust.
+    keygen_program: OsString,
+    /// Whether to trust the key of a host not in `known_hosts` without asking
+    /// (`--accept-new-host-keys`).
+    accept_new_host_keys: bool,
 }
 
 impl Default for Runner {
@@ -288,6 +302,8 @@ impl Default for Runner {
             stdin_null: OnceLock::new(),
             askpass_force: OnceLock::new(),
             credentials: Arc::default(),
+            keygen_program: OsString::from("ssh-keygen"),
+            accept_new_host_keys: false,
         }
     }
 }
@@ -346,6 +362,19 @@ impl Runner {
         self
     }
 
+    /// Trust the key of a host that is not in `known_hosts` without asking, and say so. A key that
+    /// changed is still refused.
+    pub(crate) fn with_accept_new_host_keys(mut self, accept: bool) -> Self {
+        self.accept_new_host_keys = accept;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_ssh_keygen_program(mut self, program: impl Into<OsString>) -> Self {
+        self.keygen_program = program.into();
+        self
+    }
+
     /// Where a test's passwords come from, instead of nowhere.
     #[cfg(test)]
     pub(crate) fn with_password_source(mut self, source: Arc<dyn sshauth::Source>) -> Self {
@@ -391,7 +420,26 @@ impl Runner {
         if let Some(secret) = self.credentials.cached(destination) {
             return self.run_with_password(target, argv, stdin, expect_report, &secret);
         }
-        let stderr = match self.run_attempt(target, argv, stdin, expect_report, None) {
+        let mut first = self.run_attempt(target, argv, stdin, expect_report, None);
+        if let Err(RunError::Ssh { stderr, .. }) = &first {
+            let with = |why: String| RunError::Ssh {
+                destination: destination.clone(),
+                stderr: format!("{}\n{why}", stderr.trim_end()),
+            };
+            if sshauth::changed_host_key(stderr) {
+                return Err(with(format!(
+                    "nico-pre: the host key of {destination} is not the one on record; look into \
+                     why before changing known_hosts, this tool will not trust it"
+                )));
+            }
+            if sshauth::unknown_host_key(stderr) {
+                if let Err(why) = self.trust_host_key(destination) {
+                    return Err(with(why));
+                }
+                first = self.run_attempt(target, argv, stdin, expect_report, None);
+            }
+        }
+        let stderr = match first {
             Err(RunError::Ssh { stderr, .. }) if sshauth::needs_password(&stderr) => stderr,
             other => return other,
         };
@@ -699,9 +747,14 @@ impl Runner {
         self.run_command(&Target::Ssh((*first).to_string()), &refs, stdin, true)
     }
 
-    /// A runner from the command line: `--ssh-config` and `--ssh-timeout`.
-    pub(crate) fn from_options(ssh_config: Option<PathBuf>, ssh_timeout_secs: Option<u32>) -> Self {
-        let mut runner = Self::default();
+    /// A runner from the command line: `--ssh-config`, `--ssh-timeout` and
+    /// `--accept-new-host-keys`.
+    pub(crate) fn from_options(
+        ssh_config: Option<PathBuf>,
+        ssh_timeout_secs: Option<u32>,
+        accept_new_host_keys: bool,
+    ) -> Self {
+        let mut runner = Self::default().with_accept_new_host_keys(accept_new_host_keys);
         if let Some(secs) = ssh_timeout_secs {
             runner = runner.with_connect_timeout_secs(secs);
         }
@@ -734,38 +787,161 @@ impl Runner {
         })
     }
 
+    /// What `ssh -G` resolves for `destination` from the config: one `name value` line each.
+    /// `None` where that cannot be told.
+    fn ssh_resolved(&self, destination: &str) -> Option<String> {
+        check_destination(destination).ok()?;
+        let mut args: Vec<OsString> = vec!["-G".into()];
+        if let Some(config) = &self.ssh_config {
+            args.push("-F".into());
+            args.push(config.as_os_str().to_owned());
+        }
+        args.push("--".into());
+        args.push(destination.into());
+        let [_, resolved] = self.ssh_output(&args, Instant::now() + self.timeout);
+        (!resolved.trim().is_empty()).then_some(resolved)
+    }
+
     /// The user `ssh` would log in as to `destination`: the one it names, else the one
     /// `ssh -G` resolves from the config. `None` where that cannot be told.
     fn ssh_user(&self, destination: &str) -> Option<String> {
         if let Some((user, _)) = destination.split_once('@') {
             return Some(user.to_string());
         }
-        check_destination(destination).ok()?;
-        let mut command = Command::new(&self.ssh_program);
-        self.set_env(&mut command);
-        if let Some(config) = &self.ssh_config {
-            command.arg("-F").arg(config);
-        }
-        let output = command
-            .args(["-G", "--", destination])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        String::from_utf8_lossy(&output.stdout)
+        self.ssh_resolved(destination)?
             .lines()
             .find_map(|line| line.strip_prefix("user "))
             .map(|user| user.trim().to_string())
             .filter(|user| !user.is_empty())
     }
 
-    /// What `ssh -V` prints, in an environment without the variables the runner withholds from
-    /// `ssh`. The program is stopped at `deadline`; whatever it printed by then is the answer.
+    /// Asks the person to trust the key of `destination`, which `ssh` does not know, and on a yes
+    /// adds exactly the key that was shown to their `known_hosts`. `Err` is what to tell them
+    /// when it is not trusted, and why.
+    fn trust_host_key(&self, destination: &str) -> Result<(), String> {
+        if self.credentials.key_declined(destination) {
+            return Err(format!(
+                "nico-pre: the host key of {destination} was not trusted"
+            ));
+        }
+        let (lines, shown) = self.learn_host_key(destination)?;
+        let shown = shown.join(", ");
+        let question = format!(
+            "The host key of {destination} is not known ({shown}).\nTrust it and add it to \
+             known_hosts? [y/N, a = yes for every host left in this run] "
+        );
+        match self
+            .credentials
+            .decide_key(destination, &question, self.accept_new_host_keys)
+        {
+            sshauth::KeyDecision::Trusted => {}
+            sshauth::KeyDecision::Declined => {
+                return Err(format!(
+                    "nico-pre: the host key of {destination} was not trusted"
+                ));
+            }
+            sshauth::KeyDecision::Nobody => {
+                return Err(format!(
+                    "nico-pre: the host key of {destination} is not in known_hosts ({shown}): \
+                     connect once with ssh to trust it, run on a terminal, or pass \
+                     --accept-new-host-keys"
+                ));
+            }
+        }
+        let file = self
+            .ssh_resolved(destination)
+            .and_then(|config| {
+                let home = std::env::var_os("HOME").map(PathBuf::from);
+                sshauth::known_hosts_file(&config, home.as_deref())
+            })
+            .ok_or_else(|| {
+                format!("nico-pre: cannot tell which known_hosts file ssh uses for {destination}")
+            })?;
+        sshauth::append_known_hosts(&file, &lines)
+            .map_err(|e| format!("nico-pre: cannot add the key to {}: {e}", file.display()))?;
+        eprintln!(
+            "nico-pre: trusted the host key of {destination} ({shown}), added to {}",
+            file.display()
+        );
+        Ok(())
+    }
+
+    /// The key the host presents, as known_hosts lines and fingerprints, read by a connection that
+    /// authenticates nothing and runs nothing: `ssh` verifies the host key before it
+    /// authenticates, with checking off and a private file to put it in, and is then left with no
+    /// method to try. The same config applies, so a jump host and a host alias work as for the
+    /// real connection.
+    fn learn_host_key(&self, destination: &str) -> Result<(String, Vec<String>), String> {
+        check_destination(destination).map_err(|e| e.to_string())?;
+        let dir = sshauth::PrivateDir::new()
+            .map_err(|e| format!("nico-pre: cannot make a private directory: {e}"))?;
+        let file = dir.path().join("known_hosts");
+        let mut args: Vec<OsString> = vec!["-T".into(), "-N".into()];
+        for option in [
+            "BatchMode=yes".to_string(),
+            format!("ConnectTimeout={}", self.connect_timeout_secs),
+            "StrictHostKeyChecking=no".to_string(),
+            format!("UserKnownHostsFile=\"{}\"", file.display()),
+            "GlobalKnownHostsFile=/dev/null".to_string(),
+            "PreferredAuthentications=nico-pre-learn-host-key".to_string(),
+        ] {
+            args.push("-o".into());
+            args.push(option.into());
+        }
+        if let Some(config) = &self.ssh_config {
+            args.push("-F".into());
+            args.push(config.as_os_str().to_owned());
+        }
+        args.push("--".into());
+        args.push(destination.into());
+        let [stderr, _] = self.ssh_output(&args, Instant::now() + self.timeout);
+        let lines = std::fs::read_to_string(&file)
+            .ok()
+            .filter(|lines| {
+                lines
+                    .lines()
+                    .any(|l| !l.trim().is_empty() && !l.starts_with('#'))
+            })
+            .ok_or_else(|| {
+                format!(
+                    "nico-pre: could not read the host key of {destination}: {}",
+                    stderr.trim()
+                )
+            })?;
+        let printed = std::process::Command::new(&self.keygen_program)
+            .arg("-l")
+            .arg("-f")
+            .arg(&file)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .unwrap_or_default();
+        let shown = sshauth::fingerprints(&printed);
+        if shown.is_empty() {
+            return Err(format!(
+                "nico-pre: cannot show the fingerprint of the host key of {destination} \
+                 (`ssh-keygen -l` gave none), so it is not offered for trust"
+            ));
+        }
+        Ok((lines, shown))
+    }
+
+    /// What `ssh -V` prints.
     fn ssh_version(&self, deadline: Instant) -> [String; 2] {
+        self.ssh_output(&[OsString::from("-V")], deadline)
+    }
+
+    /// What `ssh` prints, as `[stderr, stdout]`, for the arguments `args`, in an environment
+    /// without the variables the runner withholds from `ssh`. The program is stopped at
+    /// `deadline`; whatever it printed by then is the answer.
+    fn ssh_output(&self, args: &[OsString], deadline: Instant) -> [String; 2] {
         let mut command = Command::new(&self.ssh_program);
         self.set_env(&mut command);
         let Ok(mut child) = command
-            .arg("-V")
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -773,8 +949,8 @@ impl Runner {
         else {
             return [String::new(), String::new()];
         };
-        let stdout = read_capped(child.stdout.take(), VERSION_CAP);
-        let stderr = read_capped(child.stderr.take(), VERSION_CAP);
+        let stdout = read_capped(child.stdout.take(), OUTPUT_CAP);
+        let stderr = read_capped(child.stderr.take(), OUTPUT_CAP);
         loop {
             match child.try_wait() {
                 Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
@@ -786,7 +962,7 @@ impl Runner {
                 }
             }
         }
-        // `ssh -V` writes to stderr. A process left behind may hold the pipes: do not wait on it.
+        // A process left behind may hold the pipes: do not wait on it.
         let until = Instant::now() + Duration::from_millis(200);
         // Each stream on its own: a diagnostic on one must not hide the banner on the other.
         [stderr, stdout]
@@ -1453,7 +1629,7 @@ mod tests {
     fn options_from_the_command_line() {
         let dir = tempfile::tempdir().unwrap();
         let ssh = fake_ssh(dir.path(), &arg_lister());
-        let runner = Runner::from_options(Some(PathBuf::from("/tmp/my_cfg")), Some(25))
+        let runner = Runner::from_options(Some(PathBuf::from("/tmp/my_cfg")), Some(25), false)
             .with_ssh_program(&ssh);
         let out = runner
             .run(&Target::Ssh("h".to_string()), &["true"], None)
@@ -1462,7 +1638,9 @@ mod tests {
         let args: Vec<&str> = text.lines().collect();
         assert!(args.contains(&"ConnectTimeout=25"), "{args:?}");
         assert!(args.contains(&"/tmp/my_cfg"), "{args:?}");
-        let plain = Runner::from_options(None, None).with_ssh_program(&ssh);
+        assert!(Runner::from_options(None, None, true).accept_new_host_keys);
+        assert!(!Runner::from_options(None, None, false).accept_new_host_keys);
+        let plain = Runner::from_options(None, None, false).with_ssh_program(&ssh);
         let out = plain
             .run(&Target::Ssh("h".to_string()), &["true"], None)
             .unwrap();
@@ -2013,14 +2191,13 @@ if [ "${NICO_PRE_ASKPASS_VALUE:-}" = 'ACCEPTED' ]; then echo hello; REPORT; else
         }
     }
 
-    /// Only a host that wants a password gets one: a host key, a refused connection, and a host
-    /// that lists only keys end as they did, with nobody asked.
+    /// Only a host that wants a password gets one: a refused connection and a host that lists
+    /// only keys end as they did, with nobody asked. (A host key is its own question, below.)
     #[test]
     fn a_failure_that_is_not_a_password_is_not_met_with_a_prompt() {
         use crate::sshauth::Scripted;
 
         for refusal in [
-            "Host key verification failed.",
             "ssh: connect to host h port 22: Connection refused",
             "h: Permission denied (publickey).",
         ] {
@@ -2034,6 +2211,275 @@ if [ "${NICO_PRE_ASKPASS_VALUE:-}" = 'ACCEPTED' ]; then echo hello; REPORT; else
             assert!(source.asked().is_empty(), "{refusal}");
             assert_eq!(calls(&log).len(), 1, "{refusal}");
         }
+    }
+
+    /// What the stand-ins for a host whose key is not known leave behind.
+    struct KeyHost {
+        ssh: PathBuf,
+        keygen: PathBuf,
+        /// The `known_hosts` the user has, which `ssh -G` names.
+        known_hosts: PathBuf,
+        /// One line for each connection, `learn <host>` or `connect <host>`, in order.
+        log: PathBuf,
+    }
+
+    impl KeyHost {
+        /// The stand-in `ssh`: `-G` names `known_hosts`; a connection with `-N` is the one that
+        /// only learns the key, and writes `<host> ssh-ed25519 AAAAKEY<host>` to the file it is
+        /// given; any other connection succeeds when `known_hosts` has the host, and else ends
+        /// with `unknown` as its message. With `password`, the host then also wants one.
+        fn new(dir: &Path, unknown: &str, password: bool) -> Self {
+            let known_hosts = dir.join("known_hosts");
+            let log = dir.join("calls");
+            let wants = if password {
+                r#"[ "${NICO_PRE_ASKPASS_VALUE:-}" = hunter2 ] || { echo 'h: Permission denied (publickey,password).' >&2; exit 255; }"#
+            } else {
+                ":"
+            };
+            let body = r#"
+[ "$1" = -V ] && { echo 'OpenSSH_9.6p1' >&2; exit 0; }
+[ "$1" = -G ] && { echo 'user nicouser'; echo 'userknownhostsfile @KNOWN@'; exit 0; }
+prev=; dest=; for a in "$@"; do [ "$prev" = -- ] && dest=$a; prev=$a; done
+case " $* " in *" -N "*)
+  for a in "$@"; do case "$a" in UserKnownHostsFile=*) f=${a#UserKnownHostsFile=}; f=${f#\"}; f=${f%\"};; esac; done
+  echo "learn $dest" >> 'LOG'
+  echo "$*" > 'LOG.args'
+  printf '%s ssh-ed25519 AAAAKEY%s\n' "$dest" "$dest" > "$f"
+  echo 'h: Permission denied (publickey).' >&2; exit 255;;
+esac
+echo "connect $dest" >> 'LOG'
+grep -q "^$dest ssh-ed25519 " '@KNOWN@' 2>/dev/null || { echo '@UNKNOWN@' >&2; exit 255; }
+WANTS
+echo hello; REPORT"#
+                .replace("@KNOWN@", &known_hosts.to_string_lossy())
+                .replace("LOG", &log.to_string_lossy())
+                .replace("@UNKNOWN@", unknown)
+                .replace("WANTS", wants)
+                .replace("REPORT", &report(0));
+            let keygen = dir.join("ssh-keygen");
+            write_script(&keygen, r#"echo "256 SHA256:FAKEPRINT host (ED25519)""#);
+            Self {
+                ssh: fake_ssh(dir, &body),
+                keygen,
+                known_hosts,
+                log,
+            }
+        }
+
+        fn runner(&self, source: &Arc<crate::sshauth::Scripted>) -> Runner {
+            password_runner(&self.ssh, source).with_ssh_keygen_program(&self.keygen)
+        }
+
+        fn calls(&self) -> Vec<String> {
+            std::fs::read_to_string(&self.log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        fn known(&self) -> String {
+            std::fs::read_to_string(&self.known_hosts).unwrap_or_default()
+        }
+    }
+
+    const UNKNOWN_KEY: &str = "Host key verification failed.";
+
+    /// A host whose key is not known: the key is read, its fingerprint shown, and on a yes exactly
+    /// that key is added to the user's `known_hosts` and the command then runs.
+    #[test]
+    fn an_unknown_host_key_is_shown_and_trusted_on_a_yes() {
+        use crate::sshauth::Scripted;
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = KeyHost::new(dir.path(), UNKNOWN_KEY, false);
+        let source = Scripted::with_decisions(&[], &[], &["y"]);
+        let out = host
+            .runner(&source)
+            .run(&Target::Ssh("control22".to_string()), &["true"], None)
+            .unwrap();
+        assert_eq!(out.stdout_text().trim(), "hello");
+        assert_eq!(
+            host.calls(),
+            ["connect control22", "learn control22", "connect control22"]
+        );
+        assert_eq!(host.known(), "control22 ssh-ed25519 AAAAKEYcontrol22\n");
+        // The connection that reads the key authenticates nothing and runs nothing, and puts the
+        // key in a file of its own, not the user's.
+        let args = std::fs::read_to_string(format!("{}.args", host.log.display())).unwrap();
+        for option in [
+            "-N",
+            "BatchMode=yes",
+            "StrictHostKeyChecking=no",
+            "GlobalKnownHostsFile=/dev/null",
+            "PreferredAuthentications=nico-pre-learn-host-key",
+            "-- control22",
+        ] {
+            assert!(args.contains(option), "{option}: {args}");
+        }
+        assert!(
+            !args.contains(&host.known_hosts.to_string_lossy().into_owned()),
+            "the user's file is written only after the yes: {args}"
+        );
+        let asked = source.confirmed();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].contains("control22"), "{}", asked[0]);
+        assert!(
+            asked[0].contains("ED25519 SHA256:FAKEPRINT"),
+            "{}",
+            asked[0]
+        );
+    }
+
+    /// A no ends the host's checks with the reason, adds nothing to `known_hosts`, and is not asked
+    /// again in the run, nor is the host connected to to learn its key again.
+    #[test]
+    fn a_refused_host_key_is_not_added_and_not_asked_again() {
+        use crate::sshauth::Scripted;
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = KeyHost::new(dir.path(), UNKNOWN_KEY, false);
+        let source = Scripted::with_decisions(&[], &[], &["n"]);
+        let runner = host.runner(&source);
+        let target = Target::Ssh("control22".to_string());
+        for _ in 0..2 {
+            let err = runner.run(&target, &["true"], None).unwrap_err();
+            assert!(err.to_string().contains("was not trusted"), "{err}");
+            assert!(
+                err.to_string().contains("Host key verification failed"),
+                "ssh's message stays: {err}"
+            );
+        }
+        assert_eq!(host.known(), "");
+        assert_eq!(source.confirmed().len(), 1, "asked once");
+        assert_eq!(
+            host.calls(),
+            ["connect control22", "learn control22", "connect control22"],
+            "the second command only tried the connection"
+        );
+    }
+
+    /// "a" trusts this host and every one after it without another question.
+    #[test]
+    fn all_trusts_every_host_after_it() {
+        use crate::sshauth::Scripted;
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = KeyHost::new(dir.path(), UNKNOWN_KEY, false);
+        let source = Scripted::with_decisions(&[], &[], &["a"]);
+        let runner = host.runner(&source);
+        for name in ["control22", "control33"] {
+            runner
+                .run(&Target::Ssh(name.to_string()), &["true"], None)
+                .unwrap();
+        }
+        assert_eq!(source.confirmed().len(), 1);
+        assert_eq!(
+            host.known(),
+            "control22 ssh-ed25519 AAAAKEYcontrol22\ncontrol33 ssh-ed25519 AAAAKEYcontrol33\n"
+        );
+    }
+
+    /// `--accept-new-host-keys` trusts without a question, and a run with nobody to ask and no
+    /// flag trusts nothing and says what to do, with the fingerprint to check.
+    #[test]
+    fn the_flag_trusts_without_asking_and_nobody_to_ask_trusts_nothing() {
+        use crate::sshauth::Scripted;
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = KeyHost::new(dir.path(), UNKNOWN_KEY, false);
+        let source = Scripted::with_decisions(&[], &[], &[]);
+        let target = Target::Ssh("control22".to_string());
+
+        let err = host
+            .runner(&source)
+            .run(&target, &["true"], None)
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("--accept-new-host-keys"), "{text}");
+        assert!(text.contains("ED25519 SHA256:FAKEPRINT"), "{text}");
+        assert_eq!(host.known(), "");
+
+        let out = host
+            .runner(&source)
+            .with_accept_new_host_keys(true)
+            .run(&target, &["true"], None)
+            .unwrap();
+        assert_eq!(out.stdout_text().trim(), "hello");
+        assert_eq!(host.known(), "control22 ssh-ed25519 AAAAKEYcontrol22\n");
+        assert_eq!(source.confirmed().len(), 1, "only the first run asked");
+    }
+
+    /// A key that changed is never offered, with the flag or without it: nothing is read from the
+    /// host, nobody is asked, and the failure says why.
+    #[test]
+    fn a_changed_host_key_is_never_trusted() {
+        use crate::sshauth::Scripted;
+
+        let dir = tempfile::tempdir().unwrap();
+        let changed =
+            "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! Host key verification failed.";
+        let host = KeyHost::new(dir.path(), changed, false);
+        let source = Scripted::with_decisions(&[], &[], &["y"]);
+        for flag in [false, true] {
+            let err = host
+                .runner(&source)
+                .with_accept_new_host_keys(flag)
+                .run(&Target::Ssh("control22".to_string()), &["true"], None)
+                .unwrap_err();
+            assert!(err.to_string().contains("not the one on record"), "{err}");
+        }
+        assert!(source.confirmed().is_empty());
+        assert_eq!(host.known(), "");
+        assert_eq!(host.calls(), ["connect control22", "connect control22"]);
+    }
+
+    /// Without a fingerprint to show, the key is not offered for trust.
+    #[test]
+    fn a_key_whose_fingerprint_cannot_be_shown_is_not_offered() {
+        use crate::sshauth::Scripted;
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = KeyHost::new(dir.path(), UNKNOWN_KEY, false);
+        let source = Scripted::with_decisions(&[], &[], &["y"]);
+        let err = host
+            .runner(&source)
+            .with_ssh_keygen_program("false")
+            .with_accept_new_host_keys(true)
+            .run(&Target::Ssh("control22".to_string()), &["true"], None)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("cannot show the fingerprint"),
+            "{err}"
+        );
+        assert!(source.confirmed().is_empty());
+        assert_eq!(host.known(), "");
+    }
+
+    /// A host that is new and wants a password: the key first, then the password.
+    #[test]
+    fn a_new_host_that_wants_a_password_gets_the_key_question_then_the_password() {
+        use crate::sshauth::Scripted;
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = KeyHost::new(dir.path(), UNKNOWN_KEY, true);
+        let source = Scripted::with_decisions(&[], &["hunter2"], &["y"]);
+        let out = host
+            .runner(&source)
+            .run(&Target::Ssh("control22".to_string()), &["true"], None)
+            .unwrap();
+        assert_eq!(out.stdout_text().trim(), "hello");
+        assert_eq!(
+            host.calls(),
+            [
+                "connect control22",
+                "learn control22",
+                "connect control22",
+                "connect control22"
+            ]
+        );
+        assert_eq!(source.confirmed().len(), 1);
+        assert_eq!(source.asked(), ["Password for control22: "]);
     }
 
     /// Quoting leaves plain words alone and makes anything else one word.
