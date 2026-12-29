@@ -127,13 +127,22 @@ const FIX_UNTOLD: &str = "make a DPU of that prefix answer at its `dpuSsh` and a
                           so that the gateway can be found and the two told apart";
 
 /// What a DPU's OS is asked once logged in: whether it is a BlueField (its release file, or its
-/// OOB interface), and the route it takes back to the host that logged in.
-const DPU_SCRIPT: &str = "echo '@@nico-pre:dpu@@'\n\
-    if [ -e /etc/mlnx-release ] || ip link show oob_net0 >/dev/null 2>&1; then echo yes; \
-    else echo no; fi\n\
-    echo '@@nico-pre:route@@'\n\
-    ip route get \"${SSH_CLIENT%% *}\" 2>&1\n\
-    true\n";
+/// OOB interface), and the route it takes back to the host that logged in. A DPU keeps its OOB
+/// interface in a management VRF, whose table a plain lookup does not read: the route is asked
+/// for through the interface the session arrived on, and again in the VRF that interface belongs
+/// to.
+const DPU_SCRIPT: &str = r#"echo '@@nico-pre:dpu@@'
+if [ -e /etc/mlnx-release ] || ip link show oob_net0 >/dev/null 2>&1; then echo yes; else echo no; fi
+c=${SSH_CONNECTION%% *}
+s=$(echo "$SSH_CONNECTION" | cut -d' ' -f3)
+dev=$(ip -o addr show to "$s" 2>/dev/null | awk '{print $2; exit}')
+m=$(ip -o link show dev "$dev" 2>/dev/null | sed -n 's/.* master \([^ ]*\).*/\1/p')
+echo '@@nico-pre:route@@'
+if [ -n "$dev" ]; then ip route get "$c" oif "$dev" 2>&1; else ip route get "$c" 2>&1; fi
+echo '@@nico-pre:vrfroute@@'
+if [ -n "$m" ]; then ip route get "$c" vrf "$m" 2>&1; fi
+true
+"#;
 
 pub(super) fn run(ctx: &Ctx) -> eyre::Result<Outcome> {
     check(ctx.sd, &probe::shared(), &Target::Local)
@@ -284,6 +293,8 @@ struct DpuSays {
     is_dpu: bool,
     /// The next hop of its route back to this host, when the route has one.
     next_hop: Option<IpAddr>,
+    /// What it printed for that route, for a result that has no next hop to show.
+    route: String,
 }
 
 /// The next hop in what `ip route get` printed: the address after `via` (after `via inet6` for an
@@ -304,9 +315,21 @@ fn ask_dpu(runner: &Runner, target: &Target) -> Result<DpuSays, String> {
         "no" => false,
         other => return Err(format!("it printed `{other}` for what it is")),
     };
+    // The lookup through the interface first, then the one in its VRF: the first that names a
+    // next hop.
+    let printed: Vec<&str> = ["route", "vrfroute"]
+        .iter()
+        .map(|label| sections.get(label).unwrap_or_default().trim())
+        .filter(|text| !text.is_empty())
+        .collect();
     Ok(DpuSays {
         is_dpu,
-        next_hop: next_hop(sections.get("route").unwrap_or_default()),
+        next_hop: printed.iter().find_map(|text| next_hop(text)),
+        route: printed
+            .first()
+            .and_then(|text| text.lines().next())
+            .unwrap_or("it printed no route")
+            .to_string(),
     })
 }
 
@@ -496,6 +519,7 @@ fn check(sd: &SiteDef, runner: &Runner, local: &Target) -> eyre::Result<Outcome>
     // the gateway of its prefix, and is itself confirmed as a DPU's OS.
     let mut logins: Vec<(IpAddr, Result<DpuSays, String>)> = Vec::new();
     let mut gateways: Vec<(IpNet, IpAddr, &str)> = Vec::new();
+    let mut unnamed: Vec<(IpNet, String)> = Vec::new();
     for st in stated.iter().filter(|st| st.role == Role::DpuOs) {
         let ssh_only = kinds
             .iter()
@@ -504,19 +528,22 @@ fn check(sd: &SiteDef, runner: &Runner, local: &Target) -> eyre::Result<Outcome>
             continue;
         };
         let says = ask_dpu(runner, &target);
-        if let (
-            Ok(DpuSays {
-                is_dpu: true,
-                next_hop: Some(hop),
-            }),
-            Some(segment),
-        ) = (&says, segment_of(st.address))
-            && segment.prefix.contains(hop)
-            && !gateways
-                .iter()
-                .any(|(p, g, _)| *p == segment.prefix && g == hop)
+        if let (Ok(says), Some(segment)) = (&says, segment_of(st.address))
+            && says.is_dpu
         {
-            gateways.push((segment.prefix, *hop, st.controller.host_name.as_str()));
+            match says.next_hop.filter(|hop| segment.prefix.contains(hop)) {
+                Some(hop) => {
+                    if !gateways
+                        .iter()
+                        .any(|(p, g, _)| *p == segment.prefix && *g == hop)
+                    {
+                        gateways.push((segment.prefix, hop, st.controller.host_name.as_str()));
+                    }
+                }
+                // A DPU that answered and named no gateway inside its prefix: what it printed is
+                // kept for the result.
+                None => unnamed.push((segment.prefix, says.route.clone())),
+            }
         }
         logins.push((st.address, says));
     }
@@ -710,12 +737,22 @@ fn check(sd: &SiteDef, runner: &Runner, local: &Target) -> eyre::Result<Outcome>
             } else {
                 ""
             };
+            // Why the gateway is not known: no DPU of the prefix was logged in to, or one was
+            // and its route back names no gateway there.
+            let why = match segment_of(*address)
+                .and_then(|s| unnamed.iter().find(|(p, _)| *p == s.prefix))
+            {
+                Some((_, route)) => format!(
+                    "a DPU in it was asked, and its route back to this host names no gateway \
+                     inside the prefix (`{route}`)"
+                ),
+                None => "no DPU in it could be logged in to".to_string(),
+            };
             findings.push(Finding {
                 blocks: false,
                 observed: format!(
                     "{address} answers on SSH with no Redfish and is a DPU's OS or the gateway: \
-                     the gateway of its prefix could not be found, since no DPU in it could be \
-                     logged in to{as_gateway}"
+                     the gateway of its prefix could not be found, since {why}{as_gateway}"
                 ),
                 fix: FIX_UNTOLD,
             });
@@ -836,10 +873,21 @@ mod tests {
         lines.join("\n")
     }
 
+    /// What a DPU prints for a route back to this host through `gateway`.
+    fn through(gateway: &str) -> String {
+        format!("10.9.9.9 via {gateway} dev oob_net0 table 1001 src 10.10.248.55 uid 1000")
+    }
+
     /// A stand-in `ssh`. The run of the program (from "this host") prints `out`. A login at a
     /// DPU's address in `refuse` ends as `ssh` does when the connection is cut; at any other the
-    /// machine says it is a DPU whose way back to this host is through `via`.
-    fn host_with(dir: &std::path::Path, out: &str, via: &str, refuse: &[&str]) -> Runner {
+    /// machine says it is a DPU, and prints `route` for the lookup through its interface and
+    /// `vrf_route` for the one in its VRF.
+    fn host_with(
+        dir: &std::path::Path,
+        out: &str,
+        (route, vrf_route): (&str, &str),
+        refuse: &[&str],
+    ) -> Runner {
         let path = dir.join("ssh");
         let refused: String = refuse
             .iter()
@@ -857,8 +905,8 @@ mod tests {
                  *python3*) cat <<'NICO_EOF'\n{out}\nNICO_EOF\n;;\n\
                  {refused}\
                  *) echo '@@nico-pre:dpu@@'; echo yes\n\
-                 echo '@@nico-pre:route@@'\n\
-                 echo '10.9.9.9 via {via} dev oob_net0 src 10.10.248.55 uid 1000' ;;\n\
+                 echo '@@nico-pre:route@@'; echo '{route}'\n\
+                 echo '@@nico-pre:vrfroute@@'; echo '{vrf_route}' ;;\n\
                  esac\n\
                  printf '\\n@nico-pre-exit=0@\\n' >&2"
             ),
@@ -1001,13 +1049,13 @@ mod tests {
 
     /// The check with the gateway of the example, 10.10.248.62, named by every DPU.
     fn outcome(example: &Example, out: &str) -> eyre::Result<Outcome> {
-        outcome_with(example, out, "10.10.248.62", &[])
+        outcome_with(example, out, (&through("10.10.248.62"), ""), &[])
     }
 
     fn outcome_with(
         example: &Example,
         out: &str,
-        via: &str,
+        routes: (&str, &str),
         refuse: &[&str],
     ) -> eyre::Result<Outcome> {
         let mut got = None;
@@ -1015,7 +1063,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             got = Some(check(
                 ctx.sd,
-                &host_with(dir.path(), out, via, refuse),
+                &host_with(dir.path(), out, routes, refuse),
                 &this_host(),
             ));
         });
@@ -1046,7 +1094,7 @@ mod tests {
         let Outcome::Fail { observed, fix } = outcome_with(
             &Example::new(),
             &answers(&[("10.10.248.61", "ssh")]),
-            "10.10.248.61",
+            (&through("10.10.248.61"), ""),
             &[],
         )
         .unwrap() else {
@@ -1066,15 +1114,54 @@ mod tests {
         assert!(fix.starts_with("correct `gateway` of that prefix"), "{fix}");
     }
 
+    /// A DPU keeps its OOB interface in a management VRF. Where the lookup through the interface
+    /// finds nothing, the one in the VRF names the gateway. Where neither does, the DPUs are
+    /// still DPUs, and the SSH-only address left over is not guessed: the result shows the
+    /// route the DPU printed, and does not say that no DPU could be logged in to.
+    #[test]
+    fn the_gateway_is_looked_up_in_the_vrf_of_the_oob_interface() {
+        let unreachable = "RTNETLINK answers: Network is unreachable";
+        let Outcome::Pass(text) = outcome_with(
+            &Example::new(),
+            &answers(&[]),
+            (unreachable, &through("10.10.248.62")),
+            &[],
+        )
+        .unwrap() else {
+            panic!("not a pass")
+        };
+        assert!(
+            text.ends_with("gateway 10.10.248.62 as a DPU names it"),
+            "{text}"
+        );
+
+        let Outcome::Warn { observed, .. } =
+            outcome_with(&Example::new(), &answers(&[]), (unreachable, ""), &[]).unwrap()
+        else {
+            panic!("not a warning")
+        };
+        assert_eq!(
+            observed,
+            "10.10.248.62 answers on SSH with no Redfish and is a DPU's OS or the gateway: the \
+             gateway of its prefix could not be found, since a DPU in it was asked, and its \
+             route back to this host names no gateway inside the prefix (`RTNETLINK answers: \
+             Network is unreachable`), and the site definition states it as the gateway"
+        );
+    }
+
     /// With no DPU of the prefix to log in to, the gateway is not known: an SSH server at a
     /// stated `dpuSsh` is not confirmed, and the one at the stated gateway is one or the other.
     /// Both are warnings that say so; nothing is guessed.
     #[test]
     fn without_a_dpu_to_ask_ssh_only_addresses_are_not_guessed() {
         let all = ["10.10.248.55", "10.10.248.56", "10.10.248.57"];
-        let Outcome::Warn { observed, fix } =
-            outcome_with(&Example::new(), &answers(&[]), "10.10.248.62", &all).unwrap()
-        else {
+        let Outcome::Warn { observed, fix } = outcome_with(
+            &Example::new(),
+            &answers(&[]),
+            (&through("10.10.248.62"), ""),
+            &all,
+        )
+        .unwrap() else {
             panic!("not a warning")
         };
         let parts: Vec<&str> = observed.split("; ").collect();
@@ -1100,7 +1187,7 @@ mod tests {
         let Outcome::Pass(text) = outcome_with(
             &Example::new(),
             &answers(&[]),
-            "10.10.248.62",
+            (&through("10.10.248.62"), ""),
             &["10.10.248.55", "10.10.248.56"],
         )
         .unwrap() else {

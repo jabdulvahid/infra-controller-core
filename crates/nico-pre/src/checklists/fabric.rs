@@ -323,8 +323,10 @@ pub(crate) const CHECKS: &[Check] = &[
                  anywhere. An address where SSH answers with no Redfish is a DPU's OS or the \
                  gateway. The gateway is not taken from the site definition: the check logs in \
                  to each DPU's OS at its stated `dpuSsh` (the login of the other checks), has it \
-                 say that it is a BlueField, and runs `ip route get` there toward this host; the \
-                 next hop is the gateway of its prefix. The kind of a device is established, \
+                 say that it is a BlueField, and asks for its route back to this host with `ip \
+                 route get`, through the interface the session arrived on and in that \
+                 interface's VRF (a DPU keeps its OOB interface in a management VRF); the next \
+                 hop is the gateway of its prefix. The kind of a device is established, \
                  not which server it belongs to.\n\
                  Pass: every stated address answers as the device stated there, the stated \
                  gateway is the one a DPU names, and nothing else answers in the prefixes; \
@@ -335,8 +337,9 @@ pub(crate) const CHECKS: &[Check] = &[
                  Warn: a device that answers in a prefix and is stated for no site controller \
                  (with what its SSH server says of itself); a stated address that lies in no \
                  `controlPlaneOob` prefix; a prefix that is not swept; and, in a prefix where no \
-                 DPU could be logged in to, each SSH-only address, which is then a DPU's OS or \
-                 the gateway and is not guessed.\n\
+                 DPU could be logged in to, or where the DPU's route names no gateway inside the \
+                 prefix (the route is shown), each SSH-only address, which is then a DPU's OS \
+                 or the gateway and is not guessed.\n\
                  Fail: a stated address where nothing answers, or where another kind of device \
                  answers. When the same kind of device answers in that prefix at an address \
                  stated for nothing, that address is named: the device may have been given a \
