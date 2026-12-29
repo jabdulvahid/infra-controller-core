@@ -38,6 +38,7 @@ mod leaf_password;
 mod lldp;
 mod mtu;
 mod ntp;
+mod ntp_source;
 mod registry_tls;
 mod return_path;
 mod route_targets;
@@ -394,6 +395,35 @@ pub(crate) const CHECKS: &[Check] = &[
                  installed); the whole check over a stand-in `ssh` whose machines print this \
                  host's time moved by a set amount, with each reference.",
         run: Some(clock::run),
+    },
+    Check {
+        id: "fabric.dpu.ntp-source",
+        expected: "each control-plane DPU has a time client that is synchronised to a server",
+        detail: "Reads: on each control-plane DPU over `dpuSsh`: the active services whose \
+                 names say time (`systemctl list-units`, matched by pattern, so `ntpsec@mgmt`, \
+                 ntpsec in the management VRF of a BlueField image, is found), and what the \
+                 client says it follows: `ntpq -pn` for ntpsec or ntpd, `chronyc -n sources` \
+                 for chrony, `timedatectl timesync-status` for systemd-timesyncd. The servers \
+                 the client is configured with are read from its files (`/etc/ntpsec/ntp.conf` \
+                 and the servers ntpsec was given by DHCP, `/etc/chrony/chrony.conf`, \
+                 `/etc/systemd/timesyncd.conf`). A DPU has no clock that keeps time while it is \
+                 off, so its time is what this client gets; whether its clock is right now is \
+                 `fabric.clock.skew`.\n\
+                 Pass: every DPU's client follows a server; observed `3 control-plane DPUs \
+                 synchronised: the DPU of sc1 (ntpsec@mgmt to 10.1.1.10, stratum 1), ...`.\n\
+                 Warn: a DPU where a time service runs that is not one of the three (named): \
+                 whether it is synchronised is not known.\n\
+                 Fail: a DPU whose client runs and follows no server, with the servers it is \
+                 configured with and, for ntpsec, whether DHCP gave it any; a DPU where no time \
+                 client runs. Fix: give the DPU time servers it can reach from its OOB network, \
+                 in the DHCP answer there or in the client's configuration.\n\
+                 Skip: with `no DPU`; when no site controller states `dpuSsh`. A DPU without it \
+                 is listed as deferred in the others' result. With no finding, a DPU that \
+                 cannot be read is an error, not a pass; beside a finding it is named.\n\
+                 Test: what each client prints, read case by case (`ntpq` as ntpsec printed it \
+                 on a BlueField DPU whose servers were out of reach); the whole check over a \
+                 stand-in `ssh`, one case per finding.",
+        run: Some(ntp_source::run),
     },
     Check {
         id: "fabric.bgp.sessions",
