@@ -21,6 +21,7 @@ mod bfb_registry;
 mod bgp_sessions;
 pub(in crate::checklists) mod bmc_gateway;
 mod bmc_routes;
+mod clock;
 mod cluster_vip;
 mod cp_oob;
 mod curl;
@@ -129,6 +130,12 @@ static SCOPE: OnceLock<Option<Scope>> = OnceLock::new();
 /// Sets the scope of this run, from the command line. Set once, before the checklist runs.
 pub(crate) fn configure_scope(scope: Option<Scope>) {
     SCOPE.set(scope).ok();
+}
+
+/// Sets the time server of `--time-reference` for `fabric.clock.skew`, from the command line.
+/// Set once, before the checklist runs.
+pub(crate) fn configure_time_reference(server: Option<String>) {
+    clock::configure(server);
 }
 
 /// The scope of this run.
@@ -353,6 +360,40 @@ pub(crate) const CHECKS: &[Check] = &[
                  (skipped where `python3` is not installed; the read of a real service root is \
                  not run); the whole check over a stand-in `ssh`, one case per finding.",
         run: Some(cp_oob::run),
+    },
+    Check {
+        id: "fabric.clock.skew",
+        expected: "the clock of each site controller and control-plane DPU is within 5 seconds of the reference: the clock of the host `nico-pre` runs on, or the time server of --time-reference",
+        detail: "Reads: over SSH, on each site controller (to its `hostName`) and on each \
+                 control-plane DPU over `dpuSsh` (with `no DPU` the controllers only): `date -u \
+                 +%s`. The clock of the host `nico-pre` runs on is read just before and just \
+                 after the call, and only the part of a difference that lies outside that \
+                 window is counted, so a login that takes long cannot make a clock look wrong. \
+                 The reference is this host's clock. With `--time-reference <server>` it is \
+                 that time server: this host asks it once (one SNTP exchange on UDP port 123, \
+                 by a `python3` program), and every clock, this host's included, is compared \
+                 with the server's time. The result always names the reference. Whether a \
+                 machine has a time source is not looked at.\n\
+                 Pass: every machine within 5 seconds; observed `reference: this host's clock; \
+                 6 machines within 5 s of it: sc1, sc2, sc3, the DPU of sc1, ...`.\n\
+                 Fail: a machine 5 seconds or more off; observed `reference: this host's \
+                 clock; the DPU of sc2: its clock reads 2025-12-02 11:20:40 UTC, 392 days 10 h \
+                 behind the reference (2026-12-29 21:45:01 UTC)`. With this host's clock as \
+                 the reference, when every machine is off by about the same amount the result \
+                 says that this host's clock may be the one that is wrong. A machine that \
+                 could not be read is named beside those that are off. Fix: set the clock and \
+                 give the machine a time source; with a wrong clock a certificate looks not yet \
+                 valid, or expired.\n\
+                 Skip: none. A DPU without `dpuSsh` is listed as deferred in the result. With \
+                 no clock off, a machine that cannot be read, or that prints no time, is an \
+                 error, not a pass. A time server of `--time-reference` that does not answer, \
+                 or that says it is not synchronised, is an error: no other reference is used \
+                 in its place.\n\
+                 Test: the difference counted outside the window of the call; the real time \
+                 server program against a server on localhost (skipped where `python3` is not \
+                 installed); the whole check over a stand-in `ssh` whose machines print this \
+                 host's time moved by a set amount, with each reference.",
+        run: Some(clock::run),
     },
     Check {
         id: "fabric.bgp.sessions",

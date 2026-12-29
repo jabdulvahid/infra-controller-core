@@ -375,7 +375,9 @@ container) and `lldpcli`, and a controller without `dpuSsh` is reported as defer
 makes every `sudo` on it wait. `fabric.dpu.reach` then says which control-plane DPU does not
 answer on `dpuSsh` or `dpuBmc`, and where to look: the checks that read a DPU end in an error of
 their own when it is silent. `fabric.cp-oob.addresses` looks at every address of the
-control-plane OOB prefixes and says whether each device is where the site definition states it. With `no DPU` the FRR checks skip, since MetalLB peers with the ToRs,
+control-plane OOB prefixes and says whether each device is where the site definition states it.
+`fabric.clock.skew` compares the clock of each site controller and control-plane DPU with the
+clock of the host `nico-pre` runs on, or with the time server given with `--time-reference`. With `no DPU` the FRR checks skip, since MetalLB peers with the ToRs,
 and the LLDP check reads the controller itself over its `hostName`.
 
 ## Managed-host ingestion: what is validated

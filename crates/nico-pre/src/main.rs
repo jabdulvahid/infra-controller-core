@@ -123,6 +123,12 @@ struct FabricArgs {
     /// which are deferred. A check named in `--only` that the scope leaves out is an error
     #[arg(long, value_enum)]
     scope: Option<checklists::fabric::Scope>,
+    /// A time server (a host name or an address) to compare the clocks with in
+    /// `fabric.clock.skew`, in place of the clock of this host: this host asks it once, on UDP
+    /// port 123, and its own clock is then compared with it too. The result names the reference
+    /// that was used
+    #[arg(long, value_name = "SERVER")]
+    time_reference: Option<String>,
 }
 
 /// The stage checklist's arguments: the common ones, and the flag `fabric` and `ingest` have too.
@@ -324,6 +330,7 @@ fn main() -> std::process::ExitCode {
         Command::Host(a) => run_checklist(Checklist::Host, &a),
         Command::Fabric(a) => {
             checklists::fabric::configure_scope(a.scope);
+            checklists::fabric::configure_time_reference(a.time_reference.clone());
             run_checklist(Checklist::Fabric, &a.common)
         }
         Command::Platform(a) => run_checklist(Checklist::Platform, &a),
