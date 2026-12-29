@@ -22,11 +22,13 @@ mod bgp_sessions;
 pub(in crate::checklists) mod bmc_gateway;
 mod bmc_routes;
 mod cluster_vip;
+mod cp_oob;
 mod curl;
 mod default_route;
 pub(in crate::checklists) mod dhcp_api_path;
 mod dhcp_api_placement;
 mod dns;
+mod dpu_reach;
 mod evpn_peering;
 pub(in crate::checklists) mod frr;
 mod hostname;
@@ -274,6 +276,80 @@ pub(crate) const CHECKS: &[Check] = &[
                  Test: the parse of the three sections, each way a hostname fails, and the \
                  whole check over a stand-in `ssh`.",
         run: Some(hostname::run),
+    },
+    Check {
+        id: "fabric.dpu.reach",
+        expected: "each control-plane DPU answers on the addresses stated for it: its OS over SSH and its BMC",
+        detail: "Reads: `hosts.siteControllers[]` of the site definition: `dpuSsh`, `dpuBmc` and \
+                 `bmc`. The DPU's OS is asked with the `ssh` the other checks use, running \
+                 `true`. The DPU's BMC and the host BMC are asked from the host `nico-pre` runs \
+                 on, by one `python3` program that connects to TCP port 443 of each (3 seconds \
+                 each): no login is made and no password is used. The host BMC is asked only to \
+                 tell two failures apart; whether it answers is `stage.reach.bmcs`.\n\
+                 Pass: every DPU answers on each address stated for it; observed `3 \
+                 control-plane DPUs answer on the addresses stated: sc1 (SSH 10.10.248.55, BMC \
+                 10.10.248.52), ...`.\n\
+                 Warn: a DPU whose BMC does not answer while its OS does: no `fabric` check \
+                 needs the BMC.\n\
+                 Fail: a DPU whose OS does not answer on SSH, with what `ssh` said. What else \
+                 answers says where to look. Its BMC silent too and the host BMC answering: the \
+                 DPU's management port, which its OS and its BMC share (the cable, the switch \
+                 port, its VLAN), or addresses that changed. The host BMC silent too: the \
+                 controller's OOB prefix or its gateway. Its BMC answering: the DPU's OS. A DPU \
+                 that answers and does not accept the login fails too, naming the login. The \
+                 checks that read a DPU still end in an error of their own when it is silent; \
+                 this check says why once.\n\
+                 Skip: with `no DPU`; when no site controller states `dpuSsh` or `dpuBmc`. A \
+                 controller that states neither is listed as deferred in the result. No \
+                 `python3` on this host, or a program that prints nothing for an address, is an \
+                 error, not a pass.\n\
+                 Test: what `ssh` prints for each way it ends; the real program against a port \
+                 on localhost that is listened on and one that is not (skipped where `python3` \
+                 is not installed); the whole check over a stand-in `ssh`, one case per \
+                 finding.",
+        run: Some(dpu_reach::run),
+    },
+    Check {
+        id: "fabric.cp-oob.addresses",
+        expected: "what answers in the control-plane OOB prefixes is what the site definition states there: each host BMC, DPU BMC and DPU OS at its address, and the gateway",
+        detail: "Reads: `network.segments.controlPlaneOob[]` (each prefix and its gateway) and \
+                 `hosts.siteControllers[]` (`bmc`, `dpuBmc`, `dpuSsh`) of the site definition. \
+                 One `python3` program on the host `nico-pre` runs on looks at every address of \
+                 each prefix (IPv4, no larger than a /24) and at each stated address outside \
+                 them: it connects to TCP port 22 and port 443, and where 443 answers it reads \
+                 the Redfish service root, `/redfish/v1`, which needs no login. A host BMC is a \
+                 root whose `Vendor` is not Nvidia; a DPU's BMC one whose `Vendor` is Nvidia and \
+                 whose `Product` names BlueField, or that has no `Product` and says BlueField \
+                 anywhere. An address where SSH answers with no Redfish is a DPU's OS or the \
+                 gateway. The gateway is not taken from the site definition: the check logs in \
+                 to each DPU's OS at its stated `dpuSsh` (the login of the other checks), has it \
+                 say that it is a BlueField, and runs `ip route get` there toward this host; the \
+                 next hop is the gateway of its prefix. The kind of a device is established, \
+                 not which server it belongs to.\n\
+                 Pass: every stated address answers as the device stated there, the stated \
+                 gateway is the one a DPU names, and nothing else answers in the prefixes; \
+                 observed `14 addresses looked at in 1 control-plane OOB prefix, 10 answer, \
+                 each as stated: sc1 (bmc 10.10.248.49, dpuBmc 10.10.248.52, dpuSsh \
+                 10.10.248.55), ...; gateway 10.10.248.62 as a DPU names it`. A prefix that \
+                 states no DPU has no DPU to ask: its gateway is said to be not verified.\n\
+                 Warn: a device that answers in a prefix and is stated for no site controller \
+                 (with what its SSH server says of itself); a stated address that lies in no \
+                 `controlPlaneOob` prefix; a prefix that is not swept; and, in a prefix where no \
+                 DPU could be logged in to, each SSH-only address, which is then a DPU's OS or \
+                 the gateway and is not guessed.\n\
+                 Fail: a stated address where nothing answers, or where another kind of device \
+                 answers. When the same kind of device answers in that prefix at an address \
+                 stated for nothing, that address is named: the device may have been given a \
+                 new address, as happens after a reboot. A stated gateway that is not the one a \
+                 DPU names fails, naming both. Fix: correct the site definition, or give the \
+                 device its address back.\n\
+                 Skip: none. A service root with no `Vendor` cannot be told and is an error \
+                 that names the address; so is no `python3` on this host.\n\
+                 Test: the rule that tells an address, case by case; the next hop read from \
+                 each form of `ip route get`; the real program against ports on localhost \
+                 (skipped where `python3` is not installed; the read of a real service root is \
+                 not run); the whole check over a stand-in `ssh`, one case per finding.",
+        run: Some(cp_oob::run),
     },
     Check {
         id: "fabric.bgp.sessions",

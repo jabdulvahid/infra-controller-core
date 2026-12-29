@@ -372,7 +372,10 @@ The checks that read a control-plane DPU (`fabric.default-route`, `fabric.bgp.se
 `siteControllers[].dpuSsh`, as a user that can `sudo` `crictl` (FRR runs in the `doca-hbn`
 container) and `lldpcli`, and a controller without `dpuSsh` is reported as deferred, not passed.
 `fabric.dpu.hostname` runs first and reports a machine whose own hostname does not resolve, which
-makes every `sudo` on it wait. With `no DPU` the FRR checks skip, since MetalLB peers with the ToRs,
+makes every `sudo` on it wait. `fabric.dpu.reach` then says which control-plane DPU does not
+answer on `dpuSsh` or `dpuBmc`, and where to look: the checks that read a DPU end in an error of
+their own when it is silent. `fabric.cp-oob.addresses` looks at every address of the
+control-plane OOB prefixes and says whether each device is where the site definition states it. With `no DPU` the FRR checks skip, since MetalLB peers with the ToRs,
 and the LLDP check reads the controller itself over its `hostName`.
 
 ## Managed-host ingestion: what is validated
