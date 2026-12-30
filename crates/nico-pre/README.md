@@ -380,7 +380,8 @@ control-plane OOB prefixes and says whether each device is where the site defini
 clock of the host `nico-pre` runs on, or with the time server given with `--time-reference`.
 `fabric.dpu.ntp-source` says whether each control-plane DPU's time client (ntpsec, chrony or
 systemd-timesyncd) follows a server, and `fabric.cp.ntp-source` says the same of each site
-controller. With `no DPU` the FRR checks skip, since MetalLB peers with the ToRs,
+controller. `fabric.cp.ntp-site` warns when the server a site controller follows is not one of
+`network.ntpServers`. With `no DPU` the FRR checks skip, since MetalLB peers with the ToRs,
 and the LLDP check reads the controller itself over its `hostName`.
 
 ## Managed-host ingestion: what is validated

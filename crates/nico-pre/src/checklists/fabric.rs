@@ -38,6 +38,7 @@ mod leaf_password;
 mod lldp;
 mod mtu;
 mod ntp;
+mod ntp_site;
 mod ntp_source;
 mod registry_tls;
 mod return_path;
@@ -455,6 +456,37 @@ pub(crate) const CHECKS: &[Check] = &[
                  nothing. What each client prints is read case by case under \
                  `fabric.dpu.ntp-source`.",
         run: Some(ntp_source::run_cp),
+    },
+    Check {
+        id: "fabric.cp.ntp-site",
+        expected: "the server each site controller follows is one of `network.ntpServers`",
+        detail: "Reads: `network.ntpServers` and `network.serviceVips.ntp`; on each site \
+                 controller, over SSH to its `hostName`, the server its time client follows, \
+                 read as `fabric.cp.ntp-source` reads it. The servers of `network.ntpServers` \
+                 that are also in `network.serviceVips.ntp` are NICo's own: they run on the \
+                 site controllers, which cannot take their time from them, so they are left \
+                 out of the comparison. A time client left as its image has it follows the \
+                 image's public servers, which works while the site reaches the internet. \
+                 This check cannot tell that from a choice, so it never fails.\n\
+                 Pass: every site controller that follows a server follows a listed one; \
+                 observed `3 site controllers follow a server of network.ntpServers: sc1 \
+                 (10.10.0.21), ...`.\n\
+                 Warn: a site controller follows a server that is not listed; observed `sc2: \
+                 `systemd-timesyncd` follows 185.125.190.56, which is not one of \
+                 `network.ntpServers` (10.10.0.21, 10.10.0.22)`. Fix: nothing when that is \
+                 meant; when nobody set the site controller's time servers, put the site's in \
+                 its time client's configuration.\n\
+                 Skip: when `network.ntpServers` is empty; when every server in it is one of \
+                 NICo's own; when no site controller follows a server. A site controller that \
+                 follows none is `fabric.cp.ntp-source`'s finding: it is named as not compared \
+                 and does not change this result. With no warning, a site controller that \
+                 cannot be read, or whose client names a server that is not an address, is an \
+                 error, not a pass; beside a warning it is named.\n\
+                 Test: the whole check over a stand-in `ssh`: listed servers, a server that is \
+                 not listed, a site controller that follows none, one that prints nothing; the \
+                 site definition with only NICo's own servers listed, and with one beside a \
+                 site server.",
+        run: Some(ntp_site::run),
     },
     Check {
         id: "fabric.bgp.sessions",

@@ -43,7 +43,7 @@ use crate::sitedef::SiteDef;
 /// What a machine is asked: the active services whose names say time, what each client this check
 /// knows says of its sources, the servers in their configuration files, and whether ntpsec was
 /// given servers by DHCP.
-const SCRIPT: &str = r#"echo '@@nico-pre:units@@'
+pub(super) const SCRIPT: &str = r#"echo '@@nico-pre:units@@'
 systemctl list-units --type=service --state=active --no-legend '*ntp*' 'chrony*' '*timesync*' 2>/dev/null | awk '{print $1}'
 echo '@@nico-pre:ntpq@@'
 ntpq -pn 2>&1
@@ -192,7 +192,7 @@ fn configured(lines: &str) -> Vec<String> {
 
 /// What one machine's time client is doing.
 #[derive(Debug, PartialEq)]
-enum State {
+pub(super) enum State {
     /// The service, and the server it follows.
     Synchronised(String, String),
     /// The service runs and follows no server: the servers it is configured with, whether
@@ -210,7 +210,20 @@ enum State {
     NotUnderstood(Vec<String>),
 }
 
-fn read(text: &Sections) -> State {
+impl State {
+    /// The client and the server it follows, as the client names the server, when it follows
+    /// one.
+    pub(super) fn following(&self) -> Option<(&str, &str)> {
+        match self {
+            State::Synchronised(service, server) => {
+                Some((service, server.split(',').next().unwrap_or(server)))
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn read(text: &Sections) -> State {
     let section = |label: &str| text.get(label).unwrap_or_default();
     let units: Vec<&str> = section("units")
         .lines()
