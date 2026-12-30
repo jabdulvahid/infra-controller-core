@@ -40,6 +40,7 @@ mod mtu;
 mod ntp;
 mod ntp_site;
 mod ntp_source;
+mod oob_address;
 mod registry_tls;
 mod return_path;
 mod route_targets;
@@ -364,6 +365,37 @@ pub(crate) const CHECKS: &[Check] = &[
                  (skipped where `python3` is not installed; the read of a real service root is \
                  not run); the whole check over a stand-in `ssh`, one case per finding.",
         run: Some(cp_oob::run),
+    },
+    Check {
+        id: "fabric.dpu.oob-address",
+        expected: "the OOB interface of each control-plane DPU's OS holds one address, its own, with the mask of its control-plane OOB prefix",
+        detail: "Reads: on each control-plane DPU over `dpuSsh`: the address the SSH session \
+                 arrived at, the interface that holds it (whatever its name), and every \
+                 address of that interface that is not link-local (`ip -o addr show`). Only \
+                 the addresses of the family the session arrived on are counted. A DPU's OS \
+                 and its BMC share one management port: an address added by hand to the OS's \
+                 interface stays until the DPU reboots, and when another device owns it two \
+                 machines answer for it. `fabric.cp-oob.addresses` looks from outside and sees \
+                 only the machine that wins at that moment; this check asks the DPU.\n\
+                 Pass: every DPU's interface holds its own address alone, with the mask of the \
+                 `controlPlaneOob` prefix it lies in; observed `3 control-plane DPUs hold one \
+                 address on their OOB interface: the DPU of sc1 (10.10.248.55/28 on oob_net0), \
+                 ...`.\n\
+                 Warn: the mask of the DPU's own address is not that of its `controlPlaneOob` \
+                 prefix. An address that lies in no listed prefix has no mask to compare with.\n\
+                 Fail: the interface holds a second address, whoever it belongs to; observed \
+                 `the DPU of sc1: `oob_net0` holds its own 10.10.248.55/28 and also \
+                 10.10.248.52/24 (stated as `dpuBmc` of sc1)`. What the site definition states \
+                 at the other address is added when it states it. Fix: remove the other \
+                 address from the interface and from whatever configures it.\n\
+                 Skip: with `no DPU`; when no site controller states `dpuSsh`. A DPU without it \
+                 is listed as deferred in the others' result. With no finding, a DPU that \
+                 cannot be read is an error, not a pass; beside a finding it is named.\n\
+                 Test: the whole check over a stand-in `ssh`: one address, a second address \
+                 that is another device's, a second address nobody states, a wrong mask, an \
+                 address of the other family beside them, a DPU that prints nothing and one \
+                 whose session names no interface.",
+        run: Some(oob_address::run),
     },
     Check {
         id: "fabric.clock.skew",

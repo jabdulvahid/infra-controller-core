@@ -376,6 +376,8 @@ makes every `sudo` on it wait. `fabric.dpu.reach` then says which control-plane 
 answer on `dpuSsh` or `dpuBmc`, and where to look: the checks that read a DPU end in an error of
 their own when it is silent. `fabric.cp-oob.addresses` looks at every address of the
 control-plane OOB prefixes and says whether each device is where the site definition states it.
+`fabric.dpu.oob-address` asks each control-plane DPU's OS which addresses its OOB interface holds:
+a second one fails.
 `fabric.clock.skew` compares the clock of each site controller and control-plane DPU with the
 clock of the host `nico-pre` runs on, or with the time server given with `--time-reference`.
 `fabric.dpu.ntp-source` says whether each control-plane DPU's time client (ntpsec, chrony or
