@@ -15,8 +15,8 @@
  * limitations under the License.
  */
 
-//! `fabric.dpu.ntp-source`: each control-plane DPU has a time client that is synchronised to a
-//! server.
+//! `fabric.dpu.ntp-source` and `fabric.cp.ntp-source`: each control-plane DPU, and each site
+//! controller, has a time client that is synchronised to a server.
 //!
 //! A DPU has no clock that keeps time while it is off, so its time is whatever its time client
 //! gets from the network. `fabric.clock.skew` says that a clock is wrong; this check says why,
@@ -28,15 +28,19 @@
 //! systemd-timesyncd. The servers the client is configured with are read from its files, so a
 //! client that reaches none of them is reported with their names. Any other time service is
 //! named and not judged.
+//!
+//! `fabric.cp.ntp-source` asks each site controller the same over SSH to its `hostName`. A site
+//! controller keeps time while it is off, so a wrong time source shows there later: as clocks
+//! that drift apart.
 
 use eyre::eyre;
 
 use super::frr::{self, Sections};
 use crate::harness::{Ctx, Outcome};
-use crate::probe::{self, Runner};
+use crate::probe::{self, Runner, Target};
 use crate::sitedef::SiteDef;
 
-/// What the DPU is asked: the active services whose names say time, what each client this check
+/// What a machine is asked: the active services whose names say time, what each client this check
 /// knows says of its sources, the servers in their configuration files, and whether ntpsec was
 /// given servers by DHCP.
 const SCRIPT: &str = r#"echo '@@nico-pre:units@@'
@@ -48,24 +52,55 @@ chronyc -n sources 2>&1
 echo '@@nico-pre:timesyncd@@'
 timedatectl timesync-status 2>&1
 echo '@@nico-pre:servers@@'
-grep -h -E '^[[:space:]]*(server|pool)[[:space:]]' /etc/ntpsec/ntp.conf /run/ntpsec/ntp.conf.dhcp /etc/ntp.conf /etc/chrony/chrony.conf /etc/chrony.conf 2>/dev/null
+grep -h -E '^[[:space:]]*(server|pool)[[:space:]]' /etc/ntpsec/ntp.conf /run/ntpsec/ntp.conf.dhcp /etc/ntp.conf /etc/chrony/chrony.conf /etc/chrony.conf /etc/chrony/conf.d/*.conf /etc/chrony/sources.d/*.sources /etc/chrony.d/*.conf 2>/dev/null
 grep -h -E '^[[:space:]]*(NTP|FallbackNTP)=' /etc/systemd/timesyncd.conf /etc/systemd/timesyncd.conf.d/*.conf 2>/dev/null
 echo '@@nico-pre:dhcp@@'
 if [ -e /run/ntpsec/ntp.conf.dhcp ]; then echo yes; else echo no; fi
 true
 "#;
 
-const FIX_SERVERS: &str = "give the DPU time servers it can reach from its OOB network: in the \
-                           DHCP answer there, which the image's ntpsec takes them from, or in \
-                           the client's configuration (`/etc/ntpsec/ntp.conf`, \
-                           `/etc/chrony/chrony.conf`, `/etc/systemd/timesyncd.conf`)";
-const FIX_CLIENT: &str = "start a time client on the DPU (a BlueField image has `ntpsec@mgmt`)";
-const FIX_UNKNOWN: &str = "use ntpsec, chrony or systemd-timesyncd on the DPU, which this check \
-                           reads, or confirm by hand that the service named is synchronised";
+/// What differs between the two kinds of machine: what one is called, what to do about each
+/// finding, and whether a client with no server is said to have none from DHCP.
+struct Kind {
+    noun: &'static str,
+    fix_servers: &'static str,
+    fix_client: &'static str,
+    fix_unknown: &'static str,
+    says_dhcp: bool,
+}
+
+const DPU: Kind = Kind {
+    noun: "control-plane DPU",
+    fix_servers: "give the DPU time servers it can reach from its OOB network: in the DHCP \
+                  answer there, which the image's ntpsec takes them from, or in the client's \
+                  configuration (`/etc/ntpsec/ntp.conf`, `/etc/chrony/chrony.conf`, \
+                  `/etc/systemd/timesyncd.conf`)",
+    fix_client: "start a time client on the DPU (a BlueField image has `ntpsec@mgmt`)",
+    fix_unknown: "use ntpsec, chrony or systemd-timesyncd on the DPU, which this check reads, or \
+                  confirm by hand that the service named is synchronised",
+    says_dhcp: true,
+};
+
+const SITE_CONTROLLER: Kind = Kind {
+    noun: "site controller",
+    fix_servers: "give the site controller time servers it can reach, in its time client's \
+                  configuration (`/etc/chrony/chrony.conf`, `/etc/systemd/timesyncd.conf`, \
+                  `/etc/ntpsec/ntp.conf`)",
+    fix_client: "start a time client on the site controller (chrony, systemd-timesyncd or \
+                 ntpsec)",
+    fix_unknown: "use chrony, systemd-timesyncd or ntpsec on the site controller, which this \
+                  check reads, or confirm by hand that the service named is synchronised",
+    says_dhcp: false,
+};
 
 pub(super) fn run(ctx: &Ctx) -> eyre::Result<Outcome> {
     let control_plane_dpu = !ctx.decided("dpu-in-the-site-controllers", "no DPU");
     check(ctx.sd, control_plane_dpu, &probe::shared())
+}
+
+/// `fabric.cp.ntp-source`.
+pub(super) fn run_cp(ctx: &Ctx) -> eyre::Result<Outcome> {
+    check_cp(ctx.sd, &probe::shared())
 }
 
 /// A time client this check can ask.
@@ -155,7 +190,7 @@ fn configured(lines: &str) -> Vec<String> {
     out
 }
 
-/// What one DPU's time client is doing.
+/// What one machine's time client is doing.
 #[derive(Debug, PartialEq)]
 enum State {
     /// The service, and the server it follows.
@@ -214,7 +249,7 @@ fn read(text: &Sections) -> State {
     }
 }
 
-/// A finding about one DPU: whether it blocks, what was seen, and what to do. One finding has
+/// A finding about one machine: whether it blocks, what was seen, and what to do. One finding has
 /// no semicolon: the report splits a result there.
 struct Finding {
     blocks: bool,
@@ -222,7 +257,7 @@ struct Finding {
     fix: &'static str,
 }
 
-fn judge(label: &str, state: &State) -> Result<String, Finding> {
+fn judge(label: &str, state: &State, kind: &Kind) -> Result<String, Finding> {
     match state {
         State::Synchronised(service, server) => Ok(format!("{label} ({service} to {server})")),
         State::NotSynchronised {
@@ -237,7 +272,7 @@ fn judge(label: &str, state: &State) -> Result<String, Finding> {
                 format!("its servers: {}", servers.join(", "))
             };
             let dhcp = match from_dhcp {
-                Some(false) => ", and DHCP gave it none",
+                Some(false) if kind.says_dhcp => ", and DHCP gave it none",
                 _ => "",
             };
             let asked = said
@@ -249,7 +284,7 @@ fn judge(label: &str, state: &State) -> Result<String, Finding> {
                 observed: format!(
                     "{label}: `{service}` runs and is synchronised to no server ({listed}){dhcp}{asked}"
                 ),
-                fix: FIX_SERVERS,
+                fix: kind.fix_servers,
             })
         }
         State::NoClient => Err(Finding {
@@ -258,7 +293,7 @@ fn judge(label: &str, state: &State) -> Result<String, Finding> {
                 "{label}: no time client runs (ntpsec, chrony and systemd-timesyncd are not \
                  active)"
             ),
-            fix: FIX_CLIENT,
+            fix: kind.fix_client,
         }),
         State::NotUnderstood(units) => Err(Finding {
             blocks: false,
@@ -267,7 +302,7 @@ fn judge(label: &str, state: &State) -> Result<String, Finding> {
                  synchronised is not known",
                 units.join(", ")
             ),
-            fix: FIX_UNKNOWN,
+            fix: kind.fix_unknown,
         }),
     }
 }
@@ -285,18 +320,43 @@ fn check(sd: &SiteDef, control_plane_dpu: bool, runner: &Runner) -> eyre::Result
             frr::deferred_note(&dpus.deferred)
         )));
     }
+    let machines: Vec<(String, Target)> = dpus
+        .read
+        .into_iter()
+        .map(|d| (format!("the DPU of {}", d.controller.host_name), d.target))
+        .collect();
+    let note = frr::deferred_note(&dpus.deferred);
+    report(&machines, &DPU, &note, runner)
+}
+
+fn check_cp(sd: &SiteDef, runner: &Runner) -> eyre::Result<Outcome> {
+    let machines: Vec<(String, Target)> = sd
+        .hosts
+        .site_controllers
+        .iter()
+        .map(|sc| (sc.host_name.clone(), Target::Ssh(sc.host_name.clone())))
+        .collect();
+    report(&machines, &SITE_CONTROLLER, "", runner)
+}
+
+/// Asks each machine and gives the result of the check: a pass that names each client and its
+/// server, the findings, or an error when no finding was made and a machine could not be read.
+fn report(
+    machines: &[(String, Target)],
+    kind: &Kind,
+    note: &str,
+    runner: &Runner,
+) -> eyre::Result<Outcome> {
     let (mut findings, mut unreached, mut held) = (Vec::new(), Vec::new(), Vec::new());
-    for dpu in &dpus.read {
-        let label = format!("the DPU of {}", dpu.controller.host_name);
-        match frr::read(runner, &dpu.target, SCRIPT) {
+    for (label, target) in machines {
+        match frr::read(runner, target, SCRIPT) {
             Err(e) => unreached.push(format!("{label}: {e}")),
-            Ok(sections) => match judge(&label, &read(&sections)) {
+            Ok(sections) => match judge(label, &read(&sections), kind) {
                 Ok(text) => held.push(text),
                 Err(finding) => findings.push(finding),
             },
         }
     }
-    let note = frr::deferred_note(&dpus.deferred);
     if findings.is_empty() {
         if !unreached.is_empty() {
             return Err(eyre!(
@@ -305,8 +365,9 @@ fn check(sd: &SiteDef, control_plane_dpu: bool, runner: &Runner) -> eyre::Result
             ));
         }
         return Ok(Outcome::Pass(format!(
-            "{} control-plane DPU{} synchronised: {}{note}",
+            "{} {}{} synchronised: {}{note}",
             held.len(),
+            kind.noun,
             if held.len() == 1 { "" } else { "s" },
             held.join(", ")
         )));
@@ -314,7 +375,7 @@ fn check(sd: &SiteDef, control_plane_dpu: bool, runner: &Runner) -> eyre::Result
     findings.sort_by_key(|f| !f.blocks);
     let blocks = findings.iter().any(|f| f.blocks);
     let mut observed: Vec<String> = findings.iter().map(|f| f.observed.clone()).collect();
-    // A DPU that could not be asked is said beside the findings, not left out.
+    // A machine that could not be asked is said beside the findings, not left out.
     observed.extend(
         unreached
             .iter()
@@ -477,16 +538,33 @@ server ntp.ubuntu.com";
         );
     }
 
-    /// A stand-in `ssh`: each DPU prints what `by_address` gives for its address, and any other
-    /// prints a synchronised ntpsec.
-    fn site(dir: &std::path::Path, by_address: &[(&str, String)]) -> Runner {
+    /// A stand-in `ssh`: a machine whose `ssh` arguments match a pattern of `by_pattern` prints
+    /// what is given for it, and any other prints `otherwise`.
+    fn stand_in(dir: &std::path::Path, by_pattern: &[(String, String)], otherwise: &str) -> Runner {
         let path = dir.join("ssh");
         let case = |pattern: &str, out: &str| {
             format!("{pattern}) cat <<'NICO_EOF'\n{out}\nNICO_EOF\n;;\n")
         };
-        let cases: String = by_address
+        let cases: String = by_pattern
             .iter()
-            .map(|(address, out)| case(&format!("*@{address}*"), out))
+            .map(|(pattern, out)| case(pattern, out))
+            .collect();
+        probe::write_script(
+            &path,
+            &format!(
+                "case \"$*\" in\n{cases}{}esac\nprintf '\\n@nico-pre-exit=0@\\n' >&2",
+                case("*", otherwise)
+            ),
+        );
+        Runner::default().with_ssh_program(path)
+    }
+
+    /// A stand-in `ssh`: each DPU prints what `by_address` gives for its address, and any other
+    /// prints a synchronised ntpsec.
+    fn site(dir: &std::path::Path, by_address: &[(&str, String)]) -> Runner {
+        let by_pattern: Vec<(String, String)> = by_address
+            .iter()
+            .map(|(address, out)| (format!("*@{address}*"), out.clone()))
             .collect();
         let synchronised = printed(
             "ntpsec@mgmt.service",
@@ -494,14 +572,23 @@ server ntp.ubuntu.com";
             "server 10.1.1.10",
             "yes",
         );
-        probe::write_script(
-            &path,
-            &format!(
-                "case \"$*\" in\n{cases}{}esac\nprintf '\\n@nico-pre-exit=0@\\n' >&2",
-                case("*", &synchronised)
-            ),
+        stand_in(dir, &by_pattern, &synchronised)
+    }
+
+    /// A stand-in `ssh`: each site controller prints what `by_name` gives for its `hostName`,
+    /// and any other prints a synchronised chrony.
+    fn controllers(dir: &std::path::Path, by_name: &[(&str, String)]) -> Runner {
+        let by_pattern: Vec<(String, String)> = by_name
+            .iter()
+            .map(|(name, out)| (format!("*\\ {name}\\ *"), out.clone()))
+            .collect();
+        let synchronised = printed(
+            "chrony.service",
+            ("chrony", CHRONY_SYNCHRONISED),
+            "server 10.1.1.10",
+            "no",
         );
-        Runner::default().with_ssh_program(path)
+        stand_in(dir, &by_pattern, &synchronised)
     }
 
     /// DPUs whose client follows a server pass, naming the client and the server; one whose
@@ -604,6 +691,56 @@ server ntp.ubuntu.com";
             assert!(
                 second.starts_with("could not read the time client of the DPU of sc1"),
                 "{second}"
+            );
+        });
+    }
+
+    /// The site controllers are read the same way over their `hostName`: a pass names each
+    /// client and its server; one whose client reaches no server fails with the site
+    /// controller's fix and nothing said of DHCP; one that prints nothing is an error alone.
+    #[test]
+    fn the_check_reads_every_site_controller() {
+        let example = Example::new();
+        example.with_ctx(|ctx| {
+            let dir = tempfile::tempdir().unwrap();
+            let Outcome::Pass(text) = check_cp(ctx.sd, &controllers(dir.path(), &[])).unwrap()
+            else {
+                panic!("not a pass")
+            };
+            assert_eq!(
+                text,
+                "3 site controllers synchronised: sc1 (chrony to 10.1.1.10, stratum 2), sc2 \
+                 (chrony to 10.1.1.10, stratum 2), sc3 (chrony to 10.1.1.10, stratum 2)"
+            );
+
+            let no_reach = printed(
+                "ntpsec.service",
+                ("ntpq", NTPQ_NO_REACH),
+                DEFAULT_SERVERS,
+                "no",
+            );
+            let Outcome::Fail { observed, fix } =
+                check_cp(ctx.sd, &controllers(dir.path(), &[("sc2", no_reach)])).unwrap()
+            else {
+                panic!("not a failure")
+            };
+            assert_eq!(
+                observed,
+                "sc2: `ntpsec` runs and is synchronised to no server (its servers: \
+                 0.ubuntu.pool.ntp.org, 1.ubuntu.pool.ntp.org, ntp.ubuntu.com)"
+            );
+            assert!(
+                fix.starts_with("give the site controller time servers it can reach"),
+                "{fix}"
+            );
+
+            let silent = [("sc1", String::new())];
+            let err = check_cp(ctx.sd, &controllers(dir.path(), &silent))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.starts_with("could not read the time client of sc1: no output"),
+                "{err}"
             );
         });
     }

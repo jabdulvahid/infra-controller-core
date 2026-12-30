@@ -379,7 +379,8 @@ control-plane OOB prefixes and says whether each device is where the site defini
 `fabric.clock.skew` compares the clock of each site controller and control-plane DPU with the
 clock of the host `nico-pre` runs on, or with the time server given with `--time-reference`.
 `fabric.dpu.ntp-source` says whether each control-plane DPU's time client (ntpsec, chrony or
-systemd-timesyncd) follows a server. With `no DPU` the FRR checks skip, since MetalLB peers with the ToRs,
+systemd-timesyncd) follows a server, and `fabric.cp.ntp-source` says the same of each site
+controller. With `no DPU` the FRR checks skip, since MetalLB peers with the ToRs,
 and the LLDP check reads the controller itself over its `hostName`.
 
 ## Managed-host ingestion: what is validated

@@ -405,7 +405,8 @@ pub(crate) const CHECKS: &[Check] = &[
                  client says it follows: `ntpq -pn` for ntpsec or ntpd, `chronyc -n sources` \
                  for chrony, `timedatectl timesync-status` for systemd-timesyncd. The servers \
                  the client is configured with are read from its files (`/etc/ntpsec/ntp.conf` \
-                 and the servers ntpsec was given by DHCP, `/etc/chrony/chrony.conf`, \
+                 and the servers ntpsec was given by DHCP, `/etc/chrony/chrony.conf` and the \
+                 files of `/etc/chrony/conf.d` and `/etc/chrony/sources.d`, \
                  `/etc/systemd/timesyncd.conf`). A DPU has no clock that keeps time while it is \
                  off, so its time is what this client gets; whether its clock is right now is \
                  `fabric.clock.skew`.\n\
@@ -424,6 +425,36 @@ pub(crate) const CHECKS: &[Check] = &[
                  on a BlueField DPU whose servers were out of reach); the whole check over a \
                  stand-in `ssh`, one case per finding.",
         run: Some(ntp_source::run),
+    },
+    Check {
+        id: "fabric.cp.ntp-source",
+        expected: "each site controller has a time client that is synchronised to a server",
+        detail: "Reads: on each site controller, over SSH to its `hostName`: what \
+                 `fabric.dpu.ntp-source` reads on a DPU. The active services whose names say \
+                 time (`systemctl list-units`, matched by pattern), and what the client says it \
+                 follows: `chronyc -n sources` for chrony, `timedatectl timesync-status` for \
+                 systemd-timesyncd, `ntpq -pn` for ntpsec or ntpd. The servers the client is \
+                 configured with are read from its files (`/etc/chrony/chrony.conf` and the \
+                 files of `/etc/chrony/conf.d` and `/etc/chrony/sources.d`, \
+                 `/etc/systemd/timesyncd.conf`, `/etc/ntpsec/ntp.conf`). Whether the clock is \
+                 right now is `fabric.clock.skew`: a site controller keeps time while it is \
+                 off, so one with no time source can agree with the others today and drift \
+                 away later.\n\
+                 Pass: every site controller's client follows a server; observed `3 site \
+                 controllers synchronised: sc1 (chrony to 10.1.1.10, stratum 2), ...`.\n\
+                 Warn: a site controller where a time service runs that is not one of the \
+                 three (named): whether it is synchronised is not known.\n\
+                 Fail: a site controller whose client runs and follows no server, with the \
+                 servers it is configured with; a site controller where no time client runs. \
+                 Fix: give the site controller time servers it can reach, in its time client's \
+                 configuration.\n\
+                 Skip: none. With no finding, a site controller that cannot be read is an \
+                 error, not a pass; beside a finding it is named.\n\
+                 Test: the whole check over a stand-in `ssh`: a pass that names each client \
+                 and server, a client that reaches no server, a site controller that prints \
+                 nothing. What each client prints is read case by case under \
+                 `fabric.dpu.ntp-source`.",
+        run: Some(ntp_source::run_cp),
     },
     Check {
         id: "fabric.bgp.sessions",
