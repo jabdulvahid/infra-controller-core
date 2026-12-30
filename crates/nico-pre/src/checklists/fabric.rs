@@ -335,8 +335,9 @@ pub(crate) const CHECKS: &[Check] = &[
                  say that it is a BlueField, and asks for its route back to this host with `ip \
                  route get`, through the interface the session arrived on and in that \
                  interface's VRF (a DPU keeps its OOB interface in a management VRF); the next \
-                 hop is the gateway of its prefix. The kind of a device is established, \
-                 not which server it belongs to.\n\
+                 hop is the gateway of its prefix. An SSH-only address that is not the gateway \
+                 and was not logged in to is reported as SSH with no Redfish, not as a DPU's \
+                 OS. The kind of a device is established, not which server it belongs to.\n\
                  Pass: every stated address answers as the device stated there, the stated \
                  gateway is the one a DPU names, and nothing else answers in the prefixes; \
                  observed `14 addresses looked at in 1 control-plane OOB prefix, 10 answer, \
@@ -350,7 +351,8 @@ pub(crate) const CHECKS: &[Check] = &[
                  prefix (the route is shown), each SSH-only address, which is then a DPU's OS \
                  or the gateway and is not guessed.\n\
                  Fail: a stated address where nothing answers, or where another kind of device \
-                 answers. When the same kind of device answers in that prefix at an address \
+                 answers; a stated `bmc` or `dpuBmc` where SSH answers and Redfish does not is \
+                 said in those words (`where Redfish does not answer and SSH does`). When the same kind of device answers in that prefix at an address \
                  stated for nothing, that address is named: the device may have been given a \
                  new address, as happens after a reboot. A stated gateway that is not the one a \
                  DPU names fails, naming both. Fix: correct the site definition, or give the \

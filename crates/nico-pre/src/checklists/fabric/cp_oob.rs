@@ -35,7 +35,9 @@
 //! `dpuSsh`, as the other checks do, and asks it which next hop it uses to reach this host. That
 //! is the gateway of its prefix, and the stated gateway is compared with it. In a prefix where no
 //! DPU can be logged in to, the gateway stays unknown and an SSH-only address is reported as one
-//! or the other. The kind of a device is established, not which server it belongs to.
+//! or the other. An SSH-only address that is not the gateway and was not logged in to is
+//! reported by what was seen there, SSH and no Redfish: it is not said to be a DPU's OS. The
+//! kind of a device is established, not which server it belongs to.
 
 use std::net::IpAddr;
 use std::time::Duration;
@@ -187,10 +189,14 @@ enum Kind {
     /// A host BMC, with its maker.
     HostBmc(String),
     DpuBmc,
+    /// A machine that said it is a DPU when logged in to.
     DpuOs,
     /// SSH answers and there is no Redfish, and the gateway of the prefix is not known: a DPU's
     /// OS or the gateway.
     SshOnly,
+    /// SSH answers and there is no Redfish, and the gateway of the prefix is another address.
+    /// Nothing was logged in to here, so what it is was not established.
+    SshNotGateway,
     /// Something else, described.
     Unknown(String),
 }
@@ -201,7 +207,8 @@ impl Kind {
             Kind::Gateway => "the gateway".to_string(),
             Kind::HostBmc(vendor) => format!("a host BMC ({vendor})"),
             Kind::DpuBmc => "a DPU's BMC".to_string(),
-            Kind::DpuOs => "a DPU's OS (SSH, no Redfish)".to_string(),
+            Kind::DpuOs => "a DPU's OS".to_string(),
+            Kind::SshNotGateway => "an SSH server with no Redfish".to_string(),
             Kind::SshOnly => {
                 "an SSH server with no Redfish (a DPU's OS or the gateway)".to_string()
             }
@@ -232,7 +239,7 @@ impl Role {
             (self, kind),
             (Role::HostBmc, Kind::HostBmc(_))
                 | (Role::DpuBmc, Kind::DpuBmc)
-                | (Role::DpuOs, Kind::DpuOs)
+                | (Role::DpuOs, Kind::DpuOs | Kind::SshNotGateway)
         )
     }
 
@@ -554,8 +561,8 @@ fn check(sd: &SiteDef, runner: &Runner, local: &Target) -> eyre::Result<Outcome>
             .any(|st| st.role == Role::DpuOs && prefix.contains(&st.address))
     };
     // An SSH-only address is now told: the gateway a DPU named; a DPU that said so itself; a
-    // machine that accepts the login and is no DPU; a DPU's OS where the gateway is known and is
-    // another address; the stated gateway in a prefix that states no DPU, where nothing else
+    // machine that accepts the login and is no DPU; an SSH server that is not the gateway,
+    // where the gateway is known and is another address; the stated gateway in a prefix that states no DPU, where nothing else
     // looks like it. Otherwise it stays one or the other.
     for (address, kind) in &mut kinds {
         if *kind != Some(Kind::SshOnly) {
@@ -572,7 +579,7 @@ fn check(sd: &SiteDef, runner: &Runner, local: &Target) -> eyre::Result<Outcome>
                 Kind::Unknown("a machine that accepts the DPU's login and is not a DPU".to_string())
             }
         } else if segment.is_some_and(|s| found_in(s.prefix)) {
-            Kind::DpuOs
+            Kind::SshNotGateway
         } else if segment.is_some_and(|s| s.gateway == *address && !dpus_stated_in(s.prefix)) {
             Kind::Gateway
         } else {
@@ -644,14 +651,20 @@ fn check(sd: &SiteDef, runner: &Runner, local: &Target) -> eyre::Result<Outcome>
             let moved = if elsewhere.is_empty() {
                 String::new()
             } else {
+                // An address stated for nothing was not logged in to: for a DPU's OS it is
+                // named by what answers there, not as a DPU.
+                let one = elsewhere.len() == 1;
+                let answers = match st.role {
+                    Role::DpuOs if one => "an SSH server with no Redfish answers".to_string(),
+                    Role::DpuOs => "more than one SSH server with no Redfish answers".to_string(),
+                    _ => format!(
+                        "{} answers as {}",
+                        if one { "one" } else { "more than one" },
+                        st.role.device()
+                    ),
+                };
                 format!(
-                    ", and {} answers as {} at {}, stated for nothing",
-                    if elsewhere.len() == 1 {
-                        "one"
-                    } else {
-                        "more than one"
-                    },
-                    st.role.device(),
+                    ", and {answers} at {}, stated for nothing",
                     elsewhere
                         .iter()
                         .map(IpAddr::to_string)
@@ -696,13 +709,14 @@ fn check(sd: &SiteDef, runner: &Runner, local: &Target) -> eyre::Result<Outcome>
                 }
                 Some(kind) => {
                     named.extend(&elsewhere);
+                    // What was seen, and no more: SSH with no Redfish was not logged in to.
+                    let there = match kind {
+                        Kind::SshNotGateway => "Redfish does not answer and SSH does".to_string(),
+                        kind => format!("{} answers", kind.text()),
+                    };
                     findings.push(Finding {
                         blocks: true,
-                        observed: format!(
-                            "{what} is {}, where {} answers{moved}",
-                            st.address,
-                            kind.text()
-                        ),
+                        observed: format!("{what} is {}, where {there}{moved}", st.address),
                         fix: FIX_STATED,
                     });
                 }
@@ -765,12 +779,13 @@ fn check(sd: &SiteDef, runner: &Runner, local: &Target) -> eyre::Result<Outcome>
             .filter(|b| !b.is_empty())
             .map(|b| format!(" (its SSH server: {b})"))
             .unwrap_or_default();
+        let answers = match kind {
+            Kind::SshNotGateway => "answers on SSH with no Redfish".to_string(),
+            kind => format!("answers as {}", kind.text()),
+        };
         findings.push(Finding {
             blocks: false,
-            observed: format!(
-                "{address} answers as {}{banner} and is stated for no site controller",
-                kind.text()
-            ),
+            observed: format!("{address} {answers}{banner} and is stated for no site controller"),
             fix: FIX_UNSTATED,
         });
     }
@@ -1107,7 +1122,7 @@ mod tests {
              reaches this host through 10.10.248.61"
         );
         assert!(
-            second.starts_with("10.10.248.62 answers as a DPU's OS (SSH, no Redfish)")
+            second.starts_with("10.10.248.62 answers on SSH with no Redfish (its SSH server:")
                 && second.ends_with("is stated for no site controller"),
             "{second}"
         );
@@ -1183,7 +1198,8 @@ mod tests {
         );
         assert!(fix.starts_with("make a DPU of that prefix answer"), "{fix}");
 
-        // One DPU that can be asked is enough: the others are DPUs by elimination.
+        // One DPU that can be asked is enough: it names the gateway, so the SSH servers at the
+        // other stated `dpuSsh` addresses are not the gateway, and the stated addresses hold.
         let Outcome::Pass(text) = outcome_with(
             &Example::new(),
             &answers(&[]),
@@ -1221,8 +1237,8 @@ mod tests {
             observed,
             "`dpuBmc` of sc1 is 10.10.248.52, where nothing answers on SSH or Redfish, and one \
              answers as a DPU's BMC at 10.10.248.58, stated for nothing; \
-             `dpuSsh` of sc1 is 10.10.248.55, where nothing answers on SSH or Redfish, and one \
-             answers as a DPU's OS at 10.10.248.59, stated for nothing"
+             `dpuSsh` of sc1 is 10.10.248.55, where nothing answers on SSH or Redfish, and an \
+             SSH server with no Redfish answers at 10.10.248.59, stated for nothing"
         );
         assert!(
             fix.starts_with("correct `bmc`, `dpuBmc` or `dpuSsh`"),
@@ -1249,6 +1265,18 @@ mod tests {
             observed,
             "`bmc` of sc1 is 10.10.248.49, where a DPU's BMC answers"
         );
+
+        // SSH with no Redfish at a stated BMC address was not logged in to: only what was seen
+        // is said, not what the machine is.
+        let Outcome::Fail { observed, .. } =
+            outcome(&example, &answers(&[("10.10.248.52", "ssh")])).unwrap()
+        else {
+            panic!("not a failure")
+        };
+        assert_eq!(
+            observed,
+            "`dpuBmc` of sc1 is 10.10.248.52, where Redfish does not answer and SSH does"
+        );
     }
 
     /// A device nobody states, and a stated address outside every prefix, are warnings; an
@@ -1263,7 +1291,7 @@ mod tests {
         };
         assert_eq!(
             observed,
-            "10.10.248.60 answers as a DPU's OS (SSH, no Redfish) (its SSH server: \
+            "10.10.248.60 answers on SSH with no Redfish (its SSH server: \
              SSH-2.0-OpenSSH_8.9p1 Ubuntu-3) and is stated for no site controller"
         );
         assert!(fix.starts_with("state the device"), "{fix}");
