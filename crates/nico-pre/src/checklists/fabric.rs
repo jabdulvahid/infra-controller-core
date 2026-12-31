@@ -661,13 +661,17 @@ pub(crate) const CHECKS: &[Check] = &[
                  `managedHostBmc`, each `hostInband`) and `network.pathMtu`; `ping -M do -s \
                  <payload> -c 1` (tried up to three times before a silence counts as a drop) over \
                  SSH on the first site controller. The size is the segment's `mtu`, at most \
-                 `pathMtu`: a segment configured below the path MTU (the BMC and OOB segments are \
-                 commonly 1500 on a 9000 fabric) is judged against its own. A site controller is in \
+                 `pathMtu` and at most `siteControllerMtuSize`: a segment configured below the \
+                 path MTU (the BMC and OOB segments are commonly 1500 on a 9000 fabric) is judged \
+                 against its own, and a site controller cannot send above its own MTU, so \
+                 nothing larger is asked of the path from it (what the fabric carries above \
+                 that is `fabric.underlay.mtu`). A site controller is in \
                  none of these segments, so a result is the controller's path to the gateway, not \
                  what a host in the segment can send: that is `ingest.admin-data.mtu` and its \
                  siblings (planned for v2.7).\n\
                  Pass: the packet is answered on every segment; observed `5 segments: each carries \
-                 its MTU (1500, 9000)`.\n\
+                 its MTU (1500, 9000)`, with `no more than the site controllers' own MTU of 1500 \
+                 sent` when a segment's MTU is above it.\n\
                  Warn: a gateway that does not answer even a 128-byte probe, which says nothing \
                  about the MTU (ICMP may be filtered there); fix: allow echo from the site \
                  controller.\n\

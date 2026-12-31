@@ -20,9 +20,12 @@
 //! controller's path to the gateway; what a host in the segment can send is `ingest`'s question.
 //!
 //! The probe is `ping -M do -s <payload>` run on the site controller over SSH.
-//! The size is the smaller of the segment's `mtu` and `network.pathMtu`: a segment configured
-//! below the path MTU (the BMC and OOB segments are commonly 1500 on a 9000 fabric) is judged
-//! against its own MTU, not the fabric's. When the packet is dropped the check finds the largest
+//! The size is the smallest of the segment's `mtu`, `network.pathMtu` and
+//! `network.siteControllerMtuSize`. A segment configured below the path MTU (the BMC and OOB
+//! segments are commonly 1500 on a 9000 fabric) is judged against its own MTU, not the fabric's.
+//! A site controller cannot send a packet above its own MTU, so nothing larger is asked of the
+//! path from it: what the fabric carries above that is `fabric.underlay.mtu`, sent from the
+//! DPU. When the packet is dropped the check finds the largest
 //! size that passes, by the MTU `ping` reports where it does and by halving where it does not.
 //! A gateway that does not answer even a small probe is not measured, which is a warning, not a
 //! failure: ICMP may be filtered there.
@@ -74,7 +77,9 @@ fn segments(sd: &SiteDef) -> Vec<Segment> {
         target: v.target,
     });
     let missing = "no site controller is stated".to_string();
-    let size = |mtu: u32| mtu.min(n.path_mtu);
+    // No more than the site controller itself can send: above its own MTU `ping` fails on the
+    // host, which is not a drop on the path.
+    let size = |mtu: u32| mtu.min(n.path_mtu).min(n.site_controller_mtu_size);
     let mut out = vec![Segment {
         name: "admin".to_string(),
         gateway: n.segments.admin.gateway,
@@ -325,8 +330,21 @@ fn check(sd: &SiteDef, runner: &Runner) -> eyre::Result<Outcome> {
         .map(u32::to_string)
         .collect::<Vec<_>>()
         .join(", ");
+    // Said when a segment's MTU is above what a site controller can send.
+    let limit = sd.network.site_controller_mtu_size;
+    let segments = &sd.network.segments;
+    let capped = std::iter::once(segments.admin.mtu)
+        .chain(segments.control_plane_oob.iter().map(|s| s.mtu))
+        .chain(segments.managed_host_bmc.iter().map(|s| s.mtu))
+        .chain(segments.host_inband.iter().map(|s| s.mtu))
+        .any(|mtu| mtu.min(sd.network.path_mtu) > limit);
+    let capped = if capped {
+        format!(", no more than the site controllers' own MTU of {limit} sent")
+    } else {
+        String::new()
+    };
     Ok(Outcome::Pass(format!(
-        "{passed} segments: each carries its MTU ({sizes}){note}"
+        "{passed} segments: each carries its MTU ({sizes}){capped}{note}"
     )))
 }
 
@@ -595,6 +613,18 @@ mod tests {
             let got = segments(ctx.sd);
             assert_eq!((got[0].mtu, got[1].mtu), (8000, 1500));
         });
+        // A site controller cannot send above its own MTU: with the site controllers at 1500 a
+        // 9000-byte segment is probed at 1500.
+        let example = Example::new();
+        example.splice(
+            "site-def.yaml",
+            "siteControllerMtuSize: 9000",
+            "siteControllerMtuSize: 1500",
+        );
+        example.with_ctx(|ctx| {
+            let got = segments(ctx.sd);
+            assert_eq!((got[0].mtu, got[1].mtu, got[4].mtu), (1500, 1500, 1500));
+        });
     }
 
     /// Fake `ssh` that is the site controller: it runs `ping` as a link carrying `limit` bytes
@@ -649,6 +679,30 @@ printf '\n@nico-pre-exit=%s@\n' "$status" >&2"#
             assert!(
                 !observed.contains("controlPlaneOob from"),
                 "a 1500-byte segment is not a failure: {observed}"
+            );
+        });
+    }
+
+    /// With the site controllers at 1500, a host that carries 1500 on its own interface passes
+    /// every segment, the 9000-byte ones included, and the result says what was sent.
+    #[test]
+    fn a_site_controller_at_1500_is_not_asked_for_more() {
+        let example = Example::new();
+        example.splice(
+            "site-def.yaml",
+            "siteControllerMtuSize: 9000",
+            "siteControllerMtuSize: 1500",
+        );
+        example.with_ctx(|ctx| {
+            let dir = tempfile::tempdir().unwrap();
+            let outcome = check(ctx.sd, &site_controller(dir.path(), 1500)).unwrap();
+            let Outcome::Pass(text) = &outcome else {
+                panic!("{outcome:?}");
+            };
+            assert_eq!(
+                text,
+                "5 segments: each carries its MTU (1500), no more than the site controllers' \
+                 own MTU of 1500 sent"
             );
         });
     }
