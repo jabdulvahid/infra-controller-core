@@ -381,6 +381,9 @@ a second one fails.
 `fabric.cp.mtu` reads the MTU of each site controller's interface toward its DPU and compares it
 with `network.siteControllerMtuSize`; `fabric.dpu.mtu` reads the MTU of each control-plane DPU's
 uplinks and host-facing port, which HBN sets to 9216.
+`fabric.underlay.mtu` sends, from each control-plane DPU's tunnel address to the tunnel endpoints
+it knows, a packet of the site controller's MTU plus the 50 bytes VXLAN adds, and one of the
+largest segment MTU plus 50.
 `fabric.clock.skew` compares the clock of each site controller and control-plane DPU with the
 clock of the host `nico-pre` runs on, or with the time server given with `--time-reference`.
 `fabric.dpu.ntp-source` says whether each control-plane DPU's time client (ntpsec, chrony or

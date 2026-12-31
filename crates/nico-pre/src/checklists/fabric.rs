@@ -45,6 +45,7 @@ mod oob_address;
 mod registry_tls;
 mod return_path;
 mod route_targets;
+mod underlay_mtu;
 mod vantage;
 
 use std::sync::OnceLock;
@@ -596,6 +597,44 @@ pub(crate) const CHECKS: &[Check] = &[
                  Test: the whole check over a stand-in `ssh`: every port at 9216, a port at \
                  another MTU in the OS and in HBN, a port with no MTU.",
         run: Some(link_mtu::run_dpu),
+    },
+    Check {
+        id: "fabric.underlay.mtu",
+        expected: "from each control-plane DPU, every tunnel endpoint that answers carries a packet of `siteControllerMtuSize` plus 50 bytes, and of the largest segment MTU plus 50 bytes",
+        detail: "Reads: `network.siteControllerMtuSize`, every segment's `mtu` and \
+                 `network.pathMtu`; inside the HBN container of each control-plane DPU, over \
+                 `dpuSsh`: the DPU's tunnel address (the `local` of its VXLAN interface), the \
+                 remote tunnel endpoints its forwarding table names (`bridge fdb show`), and \
+                 for the first 32 of them `ping -M do -c 1 -W 1 -I <tunnel address>`: a small \
+                 packet, then one of `siteControllerMtuSize` plus 50 bytes, then one of the \
+                 largest segment MTU (at most `pathMtu`) plus 50 bytes when that is larger. A \
+                 DPU adds 50 bytes of VXLAN to every packet of its host, so the fabric must \
+                 carry that much more than the host's MTU. A site controller cannot send \
+                 above its own MTU, which is why `fabric.mtu.path` cannot test this; the DPU's \
+                 uplinks carry 9216. From a control-plane DPU the larger size is a sample of \
+                 the fabric, not a proof for the racks of managed hosts. IPv4 tunnel addresses \
+                 only.\n\
+                 Pass: every endpoint that answers a small packet answers both sizes; observed \
+                 `the DPU of sc1 (from 10.10.105.1): 6 of 8 tunnel endpoints answer and carry \
+                 9050 bytes, 2 do not answer ping`, one such sentence per DPU. Endpoints \
+                 beyond the first 32 are counted as not asked.\n\
+                 Warn: an endpoint answers `siteControllerMtuSize` plus 50 and not the largest \
+                 segment MTU plus 50; a DPU none of whose endpoints answers a small packet, or \
+                 that knows no endpoint, so that nothing was measured from it.\n\
+                 Fail: an endpoint answers a small packet and not one of \
+                 `siteControllerMtuSize` plus 50 bytes; observed names the DPU, its tunnel \
+                 address, the size and the endpoints. A DPU that cannot send the size itself \
+                 (its uplink carries less) fails with `fabric.dpu.mtu` named. Fix: the MTU of \
+                 the switch ports between those tunnel endpoints.\n\
+                 Skip: with `no DPU`; when no site controller states `dpuSsh`. A DPU without it \
+                 is listed as deferred in the others' result. With no finding, a DPU that \
+                 cannot be read, or whose HBN names no tunnel address, is an error, not a \
+                 pass; beside a finding it is named.\n\
+                 Test: the sizes from the site definition and the command that sends them; \
+                 the whole check over a stand-in `ssh`: endpoints that carry both sizes, a \
+                 drop at each size, a DPU that cannot send, endpoints that do not answer, one \
+                 size when the two are equal.",
+        run: Some(underlay_mtu::run),
     },
     Check {
         id: "fabric.mtu.path",
