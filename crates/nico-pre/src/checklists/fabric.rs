@@ -600,40 +600,55 @@ pub(crate) const CHECKS: &[Check] = &[
     },
     Check {
         id: "fabric.underlay.mtu",
-        expected: "from each control-plane DPU, every tunnel endpoint that answers carries a packet of `siteControllerMtuSize` plus 50 bytes, and of the largest segment MTU plus 50 bytes",
-        detail: "Reads: `network.siteControllerMtuSize`, every segment's `mtu` and \
-                 `network.pathMtu`; inside the HBN container of each control-plane DPU, over \
-                 `dpuSsh`: the DPU's tunnel address (the `local` of its VXLAN interface), the \
-                 remote tunnel endpoints its forwarding table names (`bridge fdb show`), and \
-                 for the first 32 of them `ping -M do -c 1 -W 1 -I <tunnel address>`: a small \
-                 packet, then one of `siteControllerMtuSize` plus 50 bytes, then one of the \
-                 largest segment MTU (at most `pathMtu`) plus 50 bytes when that is larger. A \
-                 DPU adds 50 bytes of VXLAN to every packet of its host, so the fabric must \
-                 carry that much more than the host's MTU. A site controller cannot send \
-                 above its own MTU, which is why `fabric.mtu.path` cannot test this; the DPU's \
-                 uplinks carry 9216. From a control-plane DPU the larger size is a sample of \
-                 the fabric, not a proof for the racks of managed hosts. IPv4 tunnel addresses \
-                 only.\n\
-                 Pass: every endpoint that answers a small packet answers both sizes; observed \
-                 `the DPU of sc1 (from 10.10.105.1): 6 of 8 tunnel endpoints answer and carry \
-                 9050 bytes, 2 do not answer ping`, one such sentence per DPU. Endpoints \
-                 beyond the first 32 are counted as not asked.\n\
-                 Warn: an endpoint answers `siteControllerMtuSize` plus 50 and not the largest \
-                 segment MTU plus 50; a DPU none of whose endpoints answers a small packet, or \
-                 that knows no endpoint, so that nothing was measured from it.\n\
+        expected: "from each control-plane DPU, every tunnel the control plane uses carries a packet of `siteControllerMtuSize` plus 50 bytes, and of the largest segment MTU plus 50 bytes",
+        detail: "Reads: `network.siteControllerMtuSize`, the site controllers' addresses, \
+                 every segment's gateway and `mtu`, and `network.pathMtu`; on each control-plane DPU over `dpuSsh`, inside the \
+                 HBN container: for each destination of the control plane (every other site \
+                 controller, the gateway of the admin segment and of each `controlPlaneOob`, \
+                 `managedHostBmc` and `hostInband` segment, and the default route) the route in \
+                 the control-plane VRF (`vtysh -c 'show ip route vrf vpc_<controlPlaneVni> \
+                 <address> json'`) and its tunnel endpoints, the next hops through a VXLAN \
+                 interface; then, from the DPU's own tunnel address (the `local` of its VXLAN \
+                 interface), `ping -M do -c 1 -W 1` to each distinct endpoint: a small packet, \
+                 one of `siteControllerMtuSize` plus 50 bytes, and one of the largest segment \
+                 MTU (at most `pathMtu`) plus 50 bytes when that is larger. The DPU sends everything \
+                 that leaves its site controller in VXLAN, which adds 50 bytes, so the fabric \
+                 must carry that much more than the site controller's MTU between the two \
+                 tunnel addresses. A site controller cannot send above its own MTU, which is \
+                 why `fabric.mtu.path` cannot test this; the DPU's uplinks carry 9216. A \
+                 The larger size is not a packet of the control plane: managed hosts are told \
+                 the MTU of their segment and their traffic shares switches with these \
+                 tunnels, so it samples the fabric for them. A switch often drops an echo that \
+                 follows another closely: each size is tried three times, a second apart, and \
+                 the small packet twice. IPv4 only.\n\
+                 Pass: every tunnel endpoint that answers a small packet answers both sizes; \
+                 observed, one sentence per DPU, `the DPU of sc1 (from 10.10.105.1): 1550 and \
+                 9050 bytes carried to 3 tunnel endpoints: 10.10.105.2 (for site controller sc2), \
+                 10.16.24.10 (for admin, the default route), ...`, followed by what was not \
+                 measured: an endpoint that does not answer `ping`, and a destination with no \
+                 route or whose route names no tunnel endpoint.\n\
+                 Warn: an endpoint answers `siteControllerMtuSize` plus 50 bytes and not the \
+                 largest segment MTU plus 50 in three tries, or the DPU cannot send that size \
+                 itself; a DPU none of whose tunnel endpoints answers a small packet, or none of \
+                 whose destinations has a tunnel endpoint, so that nothing was measured from \
+                 it.\n\
                  Fail: an endpoint answers a small packet and not one of \
-                 `siteControllerMtuSize` plus 50 bytes; observed names the DPU, its tunnel \
-                 address, the size and the endpoints. A DPU that cannot send the size itself \
-                 (its uplink carries less) fails with `fabric.dpu.mtu` named. Fix: the MTU of \
-                 the switch ports between those tunnel endpoints.\n\
-                 Skip: with `no DPU`; when no site controller states `dpuSsh`. A DPU without it \
-                 is listed as deferred in the others' result. With no finding, a DPU that \
+                 `siteControllerMtuSize` plus 50 bytes in three tries; \
+                 observed names the DPU, its tunnel address, the size, the endpoint and what \
+                 it serves. A DPU that cannot send that size itself (its uplink carries less) \
+                 fails with `fabric.dpu.mtu` named. Fix: the MTU of the switch ports between \
+                 the DPU and those tunnel endpoints.\n\
+                 Skip: with `no DPU`; when the `smn` decision is not SMN on the control-plane \
+                 DPU, since the DPU then routes the site controller's traffic in its default \
+                 VRF without a tunnel; when no site controller states `dpuSsh`. A DPU without \
+                 it is listed as deferred in the others' result. With no finding, a DPU that \
                  cannot be read, or whose HBN names no tunnel address, is an error, not a \
                  pass; beside a finding it is named.\n\
-                 Test: the sizes from the site definition and the command that sends them; \
-                 the whole check over a stand-in `ssh`: endpoints that carry both sizes, a \
-                 drop at each size, a DPU that cannot send, endpoints that do not answer, one \
-                 size when the two are equal.",
+                 Test: the tunnel endpoints read from a route as FRR prints it; the \
+                 destinations and the command from the site definition; the whole check over \
+                 a stand-in `ssh`: tunnels that carry the sizes, a drop at each size, a DPU \
+                 that cannot send, an endpoint that does not answer, a destination with no \
+                 route, one size when the two are equal.",
         run: Some(underlay_mtu::run),
     },
     Check {
