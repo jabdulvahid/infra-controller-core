@@ -35,6 +35,7 @@ pub(in crate::checklists) mod frr;
 mod hostname;
 mod kube;
 mod leaf_password;
+mod link_mtu;
 mod lldp;
 mod mtu;
 mod ntp;
@@ -548,6 +549,53 @@ pub(crate) const CHECKS: &[Check] = &[
                  each failure; the whole check over a stand-in `ssh` for the example's three \
                  controllers.",
         run: Some(bgp_sessions::run),
+    },
+    Check {
+        id: "fabric.cp.mtu",
+        expected: "the interface that carries each site controller's default route has the MTU of `network.siteControllerMtuSize`",
+        detail: "Reads: `network.siteControllerMtuSize`; on each site controller, over SSH to \
+                 its `hostName`, its default route (`ip route show default`, IPv4, else IPv6), \
+                 the interface that route names and the MTU of that interface. \
+                 `siteControllerMtuSize` is the MTU of the site controller's own interface \
+                 toward its DPU: the control-plane DPU scripts write it into the host's netplan \
+                 (`/etc/netplan/99_config.yaml`) and nowhere else. No packet is sent: what the \
+                 path carries is `fabric.mtu.path`.\n\
+                 Pass: every site controller's interface has the stated MTU; observed `3 site \
+                 controllers have the stated MTU of 1500 on the interface that carries the \
+                 default route: sc1 (ens1np0), ...`.\n\
+                 Fail: the interface has another MTU; observed names the site controller, the \
+                 interface, its MTU and the stated one. Fix: the interface's MTU in the host's \
+                 netplan, or `network.siteControllerMtuSize`.\n\
+                 Skip: none. With no finding, a site controller that cannot be read, that has \
+                 no default route, or whose interface gives no MTU is an error, not a pass; \
+                 beside a finding it is named.\n\
+                 Test: the whole check over a stand-in `ssh`: the stated MTU, another MTU, no \
+                 default route, a site controller that prints nothing.",
+        run: Some(link_mtu::run_cp),
+    },
+    Check {
+        id: "fabric.dpu.mtu",
+        expected: "the uplinks and the host-facing port of each control-plane DPU have an MTU of 9216, in its OS and in HBN",
+        detail: "Reads: on each control-plane DPU over `dpuSsh`: the MTU of `p0`, `p1` and \
+                 `pf0hpf` in the DPU's OS, and of `p0_if`, `p1_if` and `pf0hpf_if` inside the \
+                 HBN container (`sudo crictl exec`). HBN sets these ports to 9216 at startup, \
+                 and the setting can be lost there when the ports are renamed. On a managed \
+                 DPU the NICo agent sets it again; a control-plane DPU has no agent, and the \
+                 control-plane DPU scripts set no MTU on the DPU. The value is not taken from \
+                 the site definition: `siteControllerMtuSize` is the host's. No packet is \
+                 sent.\n\
+                 Pass: every port is at 9216; observed `3 control-plane DPUs: the uplinks and \
+                 the host-facing port at 9216 in the OS and in HBN: the DPU of sc1, ...`.\n\
+                 Fail: a port at another MTU; observed `the DPU of sc1: an MTU that is not 9216 \
+                 on p0 (1500), p0_if in HBN (1500)`. Fix: set the port's MTU to 9216 on the \
+                 DPU, as the NICo agent does on a managed DPU.\n\
+                 Skip: with `no DPU`; when no site controller states `dpuSsh`. A DPU without it \
+                 is listed as deferred in the others' result. With no finding, a DPU that \
+                 cannot be read, where no HBN container runs, or that gives no MTU for a port \
+                 is an error, not a pass; beside a finding it is named.\n\
+                 Test: the whole check over a stand-in `ssh`: every port at 9216, a port at \
+                 another MTU in the OS and in HBN, a port with no MTU.",
+        run: Some(link_mtu::run_dpu),
     },
     Check {
         id: "fabric.mtu.path",
