@@ -24,6 +24,7 @@ mod bmc_routes;
 mod clock;
 mod cluster_vip;
 mod cp_oob;
+mod cp_oob_isolation;
 mod curl;
 mod default_route;
 pub(in crate::checklists) mod dhcp_api_path;
@@ -398,6 +399,36 @@ pub(crate) const CHECKS: &[Check] = &[
                  address of the other family beside them, a DPU that prints nothing and one \
                  whose session names no interface.",
         run: Some(oob_address::run),
+    },
+    Check {
+        id: "fabric.cp-oob.isolation",
+        expected: "no site controller reaches the site controllers' own out-of-band devices: their host BMCs, their DPUs' BMCs and their DPUs' OOB ports",
+        detail: "Reads: every `bmc`, `dpuBmc` and `dpuSsh` address of `hosts.siteControllers`; \
+                 on each site controller, over SSH to its `hostName`, a `python3` program \
+                 that tries one TCP connection to each of them (port 443 for a BMC, port 22 \
+                 for a DPU's OS), all at once, three seconds each. The datacenter owns the \
+                 site controllers' own out-of-band segment: NICo is not to manage its own \
+                 controllers, no NICo component reaches those devices, and the control-plane \
+                 DPU never imports that segment's route target \
+                 (`scripts/control-plane-dpu/control-plane-network.md`). The site definition \
+                 does not state that route target, so the check does not read a file: it \
+                 tries the path.\n\
+                 Pass: no site controller reaches any of them; observed `3 site controllers \
+                 reach none of the 9 out-of-band addresses stated for the site controllers \
+                 (`bmc`, `dpuBmc`, `dpuSsh`)`.\n\
+                 Fail: a device is reached, whether its port answers or refuses the \
+                 connection; observed `` `bmc` of sc2 (10.10.248.50) is reached from sc1, sc3 \
+                 (port 443 answers)``, one finding per device, with the site controllers that \
+                 reach it. Fix: the datacenter is not to export that segment with a route \
+                 target the site controllers' DPUs import.\n\
+                 Skip: with `no DPU`. With no finding, a site controller that cannot be read, \
+                 or that has no `python3`, is an error, not a pass; beside a finding it is \
+                 named.\n\
+                 Test: the devices from the site definition; the real program against ports \
+                 on localhost, one open and one closed (skipped where `python3` is not \
+                 installed); the whole check over a stand-in `ssh`: silence, a device that \
+                 answers, one that refuses, a site controller without `python3`.",
+        run: Some(cp_oob_isolation::run),
     },
     Check {
         id: "fabric.clock.skew",

@@ -378,6 +378,8 @@ their own when it is silent. `fabric.cp-oob.addresses` looks at every address of
 control-plane OOB prefixes and says whether each device is where the site definition states it.
 `fabric.dpu.oob-address` asks each control-plane DPU's OS which addresses its OOB interface holds:
 a second one fails.
+`fabric.cp-oob.isolation` tries, from each site controller, the out-of-band addresses of the site
+controllers themselves: none is to answer, since NICo does not manage its own controllers.
 `fabric.cp.mtu` reads the MTU of each site controller's interface toward its DPU and compares it
 with `network.siteControllerMtuSize`; `fabric.dpu.mtu` reads the MTU of each control-plane DPU's
 uplinks and host-facing port, which HBN sets to 9216.
