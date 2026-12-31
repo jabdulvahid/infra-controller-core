@@ -162,8 +162,11 @@ fn destinations(sd: &SiteDef, own: &str) -> Vec<Destination> {
 }
 
 /// The tunnel endpoints of the route FRR printed for one lookup (`show ip route vrf <vrf>
-/// <address> json`): the next hops of the installed route that go out through a VXLAN
-/// interface. `Err` says why there is none.
+/// <address> json`): the IPv4 next hops of the installed route that FRR marks `onLink`. That
+/// mark is what a tunnel's next hop carries, the address of the far tunnel endpoint, which is
+/// on no network of the interface. The interface differs: a route of the VRF's own VNI goes
+/// out through its `vlan<n>_l3` interface, one imported from another through `vxlan<n>`.
+/// `Err` says why there is none.
 fn tunnel_endpoints(text: &str) -> Result<Vec<Ipv4Addr>, String> {
     let value: Value = serde_json::from_str(text.trim()).map_err(|_| {
         text.lines()
@@ -188,11 +191,7 @@ fn tunnel_endpoints(text: &str) -> Result<Vec<Ipv4Addr>, String> {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|hop| {
-            hop.get("interfaceName")
-                .and_then(Value::as_str)
-                .is_some_and(|name| name.starts_with("vxlan"))
-        })
+        .filter(|hop| flag(hop, "onLink"))
         .filter_map(|hop| hop.get("ip").and_then(Value::as_str)?.parse().ok())
         .collect();
     if endpoints.is_empty() {
@@ -297,11 +296,27 @@ fn judge(label: &str, seen: &Seen, sizes: Sizes) -> Result<String, Vec<Finding>>
     let size = sizes.control;
     let answer = |n: usize| if n == 1 { "answers" } else { "answer" };
     let from = format!("{label} (from {})", seen.local);
-    let named = |reply: Reply| -> Vec<String> {
+    let count = |reply: Reply| {
         seen.endpoints
             .iter()
             .filter(|(_, _, r)| *r == reply)
-            .map(|(address, serves, _)| format!("{address} (for {})", serves.join(", ")))
+            .count()
+    };
+    // The endpoints with one reply, those that serve the same destinations as one group:
+    // `10.10.103.10, 10.10.103.11 (for admin, the default route)`.
+    let named = |reply: Reply| -> Vec<String> {
+        let mut groups: Vec<(Vec<String>, &Vec<String>)> = Vec::new();
+        for (address, serves, _) in seen.endpoints.iter().filter(|(_, _, r)| *r == reply) {
+            match groups.iter_mut().find(|(_, s)| *s == serves) {
+                Some((addresses, _)) => addresses.push(address.to_string()),
+                None => groups.push((vec![address.to_string()], serves)),
+            }
+        }
+        groups
+            .iter()
+            .map(|(addresses, serves)| {
+                format!("{} (for {})", addresses.join(", "), serves.join(", "))
+            })
             .collect()
     };
     let (carried, silent) = (named(Reply::Carried), named(Reply::Silent));
@@ -324,7 +339,7 @@ fn judge(label: &str, seen: &Seen, sizes: Sizes) -> Result<String, Vec<Finding>>
                 "{from}: a packet of {size} bytes (`siteControllerMtuSize` plus \
                  {VXLAN_OVERHEAD}) is not answered in {TRIES} tries by {}, which {} a small one",
                 dropped.join(", "),
-                answer(dropped.len())
+                answer(count(Reply::Dropped))
             ),
             fix: FIX_PATH,
         });
@@ -350,7 +365,7 @@ fn judge(label: &str, seen: &Seen, sizes: Sizes) -> Result<String, Vec<Finding>>
                      {VXLAN_OVERHEAD}) is not answered in {TRIES} tries by {}, which {} {size} \
                      bytes",
                     dropped.join(", "),
-                    answer(dropped.len())
+                    answer(count(Reply::SegmentDropped))
                 ),
                 fix: FIX_SEGMENT,
             });
@@ -380,13 +395,13 @@ fn judge(label: &str, seen: &Seen, sizes: Sizes) -> Result<String, Vec<Finding>>
     };
     let mut text = format!(
         "{from}: {carries} carried to {} tunnel endpoint{}: {}",
-        carried.len(),
-        if carried.len() == 1 { "" } else { "s" },
+        count(Reply::Carried),
+        if count(Reply::Carried) == 1 { "" } else { "s" },
         carried.join(", ")
     );
     let mut not_measured = silent
         .iter()
-        .map(|s| format!("{s} does not answer ping"))
+        .map(|s| format!("{s} did not answer ping"))
         .collect::<Vec<_>>();
     not_measured.extend(seen.untunnelled.iter().cloned());
     if !not_measured.is_empty() {
@@ -545,12 +560,17 @@ mod tests {
         example
     }
 
-    /// A route as FRR prints it for a lookup: next hops `via`, each `address interface`.
+    /// A route as FRR prints it for a lookup: tunnel next hops `via`, each `address interface`.
     fn route(prefix: &str, via: &[(&str, &str)]) -> String {
+        hops(prefix, via, true)
+    }
+
+    /// The same, with next hops that are tunnels (`on_link`) or not.
+    fn hops(prefix: &str, via: &[(&str, &str)], on_link: bool) -> String {
         let hops: Vec<String> = via
             .iter()
             .map(|(ip, dev)| {
-                format!(r#"{{"fib":true,"ip":"{ip}","interfaceName":"{dev}","vrf":"default","active":true,"onLink":true,"weight":1}}"#)
+                format!(r#"{{"fib":true,"ip":"{ip}","interfaceName":"{dev}","vrf":"default","active":true,"onLink":{on_link},"weight":1}}"#)
             })
             .collect();
         format!(
@@ -559,20 +579,32 @@ mod tests {
         )
     }
 
-    /// The tunnel endpoints are the VXLAN next hops of the installed route; a route through
-    /// another interface, no route, and what is not JSON have none, and say why.
+    /// A route of the control-plane VRF's own VNI, as FRR on a control-plane DPU printed it for
+    /// the address of another site controller (addresses changed): its next hop is the other
+    /// DPU's tunnel address, through the VRF's `_l3` interface and not a `vxlan` one.
+    const OWN_VNI: &str = r#"{"10.10.248.90/31":[{"protocol":"bgp","selected":true,"destSelected":true,"distance":20,"metric":0,"installed":true,"nexthopGroupId":5670,"uptime":"03w6d03h","prefix":"10.10.248.90/31","prefixLen":31,"vrfId":4,"vrfName":"vpc_60020","table":1002,"internalStatus":16,"internalFlags":8,"internalNextHopNum":1,"internalNextHopActiveNum":1,"installedNexthopGroupId":5670,"nexthops":[{"flags":267,"fib":true,"ip":"10.10.105.2","afi":"ipv4","interfaceIndex":7,"interfaceName":"vlan4030_l3","active":true,"onLink":true,"weight":1}]}
+]}"#;
+
+    /// The tunnel endpoints are the next hops FRR marks `onLink`, whatever the interface: a
+    /// `vxlan` one for an imported route, the VRF's `_l3` one for a route of its own VNI. A
+    /// next hop on a connected network, no route, and what is not JSON have none, and say why.
     #[test]
     fn the_tunnel_endpoints_of_a_route_are_read() {
         let both = route(
             "0.0.0.0/0",
-            &[("10.16.24.10", "vxlan48"), ("10.16.24.11", "vxlan48")],
+            &[("10.10.103.10", "vxlan48"), ("10.10.103.11", "vxlan48")],
         );
         assert_eq!(
             tunnel_endpoints(&both).unwrap(),
-            ["10.16.24.10", "10.16.24.11"].map(|a| a.parse::<Ipv4Addr>().unwrap())
+            ["10.10.103.10", "10.10.103.11"].map(|a| a.parse::<Ipv4Addr>().unwrap())
         );
         assert_eq!(
-            tunnel_endpoints(&route("10.10.248.88/31", &[("10.10.248.89", "pf0hpf_if")])),
+            tunnel_endpoints(OWN_VNI).unwrap(),
+            ["10.10.105.2".parse::<Ipv4Addr>().unwrap()]
+        );
+        let connected = hops("10.10.248.88/31", &[("10.10.248.89", "pf0hpf_if")], false);
+        assert_eq!(
+            tunnel_endpoints(&connected),
             Err("its route names no tunnel endpoint".to_string())
         );
         assert_eq!(tunnel_endpoints("{}"), Err("no route".to_string()));
@@ -623,8 +655,8 @@ mod tests {
             control: 1550,
             segment: Some(9050),
         };
-        let command = ping_command(both, &["10.16.24.10".parse().unwrap()]);
-        assert!(command.contains("for t in 10.16.24.10; do"), "{command}");
+        let command = ping_command(both, &["10.10.103.10".parse().unwrap()]);
+        assert!(command.contains("for t in 10.10.103.10; do"), "{command}");
         assert!(command.contains("a=$(p 1522 \"$t\" 3)"), "{command}");
         assert!(command.contains("b=$(p 9022 \"$t\" 3)"), "{command}");
         // The command goes inside single quotes on the DPU: it has none of its own.
@@ -683,7 +715,7 @@ mod tests {
             // through an endpoint that does not answer ping, and has no route for the admin
             // segment; everything else goes through the gateway pair.
             let first = printed(
-                "10.16.24.10",
+                "10.10.103.10",
                 &[
                     (0, route("10.10.248.90/31", &[("10.10.105.2", "vxlan48")])),
                     (1, route("10.10.248.92/31", &[("10.10.105.3", "vxlan48")])),
@@ -693,7 +725,7 @@ mod tests {
                 &[
                     "10.10.105.2 ok ok -",
                     "10.10.105.3 no - -",
-                    "10.16.24.10 ok ok -",
+                    "10.10.103.10 ok ok -",
                 ],
             );
             let Outcome::Pass(text) = check(
@@ -709,7 +741,7 @@ mod tests {
             assert!(
                 sc1.starts_with(
                     "the DPU of sc1 (from 10.10.105.1): 9050 bytes carried to 2 tunnel \
-                     endpoints: 10.10.105.2 (for site controller sc2), 10.16.24.10 (for \
+                     endpoints: 10.10.105.2 (for site controller sc2), 10.10.103.10 (for \
                      controlPlaneOob, "
                 ),
                 "{sc1}"
@@ -717,7 +749,7 @@ mod tests {
             assert!(
                 sc1.ends_with(
                     "the default route), not measured: 10.10.105.3 (for site controller sc3) \
-                     does not answer ping, admin (no route)"
+                     did not answer ping, admin (no route)"
                 ),
                 "{sc1}"
             );
@@ -784,6 +816,51 @@ mod tests {
                     && fix.contains("`fabric.dpu.mtu`")
                     && fix.contains("allow ICMP echo"),
                 "{fix}"
+            );
+        });
+    }
+
+    /// Endpoints that serve the same destinations are named as one group, and each endpoint
+    /// counts.
+    #[test]
+    fn endpoints_that_serve_the_same_destinations_are_one_group() {
+        Example::new().with_ctx(|ctx| {
+            let dir = tempfile::tempdir().unwrap();
+            // The admin segment and the default route both go through a pair of endpoints.
+            let pair = route(
+                "0.0.0.0/0",
+                &[("10.10.103.10", "vxlan48"), ("10.10.103.11", "vxlan48")],
+            );
+            let first = printed(
+                "10.10.102.1",
+                &[(2, pair.clone()), (7, pair)],
+                "10.10.105.1",
+                &[
+                    "10.10.102.1 ok ok -",
+                    "10.10.103.10 ok ok -",
+                    "10.10.103.11 ok ok -",
+                ],
+            );
+            let Outcome::Pass(text) = check(
+                ctx.sd,
+                true,
+                Some(VRF),
+                &site(dir.path(), &[("10.10.248.55", first)]),
+            )
+            .unwrap() else {
+                panic!("not a pass")
+            };
+            let sc1 = text.split("; ").next().unwrap();
+            assert!(
+                sc1.starts_with(
+                    "the DPU of sc1 (from 10.10.105.1): 9050 bytes carried to 3 tunnel \
+                     endpoints: 10.10.102.1 (for site controller sc2, site controller sc3, "
+                ),
+                "{sc1}"
+            );
+            assert!(
+                sc1.ends_with("10.10.103.10, 10.10.103.11 (for admin, the default route)"),
+                "{sc1}"
             );
         });
     }

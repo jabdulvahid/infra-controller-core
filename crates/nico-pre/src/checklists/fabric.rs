@@ -607,8 +607,9 @@ pub(crate) const CHECKS: &[Check] = &[
                  controller, the gateway of the admin segment and of each `controlPlaneOob`, \
                  `managedHostBmc` and `hostInband` segment, and the default route) the route in \
                  the control-plane VRF (`vtysh -c 'show ip route vrf vpc_<controlPlaneVni> \
-                 <address> json'`) and its tunnel endpoints, the next hops through a VXLAN \
-                 interface; then, from the DPU's own tunnel address (the `local` of its VXLAN \
+                 <address> json'`) and its tunnel endpoints, the IPv4 next hops FRR marks \
+                 `onLink` (through a `vxlan` interface for an imported route, the VRF's `_l3` \
+                 interface for one of its own VNI); then, from the DPU's own tunnel address (the `local` of its VXLAN \
                  interface), `ping -M do -c 1 -W 1` to each distinct endpoint: a small packet, \
                  one of `siteControllerMtuSize` plus 50 bytes, and one of the largest segment \
                  MTU (at most `pathMtu`) plus 50 bytes when that is larger. The DPU sends everything \
@@ -624,7 +625,8 @@ pub(crate) const CHECKS: &[Check] = &[
                  Pass: every tunnel endpoint that answers a small packet answers both sizes; \
                  observed, one sentence per DPU, `the DPU of sc1 (from 10.10.105.1): 1550 and \
                  9050 bytes carried to 3 tunnel endpoints: 10.10.105.2 (for site controller sc2), \
-                 10.16.24.10 (for admin, the default route), ...`, followed by what was not \
+                 10.10.103.10, 10.10.103.11 (for admin, the default route)`, endpoints that \
+                 serve the same destinations named together, followed by what was not \
                  measured: an endpoint that does not answer `ping`, and a destination with no \
                  route or whose route names no tunnel endpoint.\n\
                  Warn: an endpoint answers `siteControllerMtuSize` plus 50 bytes and not the \
@@ -644,7 +646,8 @@ pub(crate) const CHECKS: &[Check] = &[
                  it is listed as deferred in the others' result. With no finding, a DPU that \
                  cannot be read, or whose HBN names no tunnel address, is an error, not a \
                  pass; beside a finding it is named.\n\
-                 Test: the tunnel endpoints read from a route as FRR prints it; the \
+                 Test: the tunnel endpoints read from a route as FRR prints it, in both forms \
+                 of interface; the \
                  destinations and the command from the site definition; the whole check over \
                  a stand-in `ssh`: tunnels that carry the sizes, a drop at each size, a DPU \
                  that cannot send, an endpoint that does not answer, a destination with no \
