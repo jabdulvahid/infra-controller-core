@@ -985,7 +985,10 @@ pub(crate) const CHECKS: &[Check] = &[
                  interface. The lookup is made as for a forwarded packet, so it answers for a VIP \
                  the host does not hold (MetalLB advertises its VIPs without putting them on an \
                  interface) and honours an `ip rule from <VIP>`; without `iif lo` the kernel \
-                 refuses such a VIP with \"Network unreachable\". The next hop the plan states \
+                 refuses such a VIP with \"Network unreachable\". A VIP that is local to the \
+                 host (an address of an interface, or a `local` route that covers it) is refused \
+                 in that form with \"Invalid argument\", so a lookup that fails is asked again \
+                 without `iif lo`, and whichever answers is judged. The next hop the plan states \
                  is the DPU end of the controller's control-plane /31 \
                  (`forgeControlPlanePrefix`), or with `no DPU` the admin segment's gateway, \
                  except that with `no DPU` the controller is on the admin segment, so a reply \
@@ -997,7 +1000,8 @@ pub(crate) const CHECKS: &[Check] = &[
                  larger of `all` and the interface's own setting is 1), which drops a reply from \
                  a VIP the host does not hold; fix: set it to 2 or 0.\n\
                  Fail: a reply that leaves by another interface or next hop, or directly on a \
-                 link, or finds no route; observed names the controller, the VIP, the prefix, \
+                 link, or finds no route in either form of the lookup (observed gives both errors \
+                 when they differ); observed names the controller, the VIP, the prefix, \
                  the interface and next hop found, and the `ip rule` that sends the VIP's \
                  traffic to another table when there is one; fix: the host default route or its \
                  static route in netplan, or that rule. A controller that cannot be reached is \

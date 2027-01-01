@@ -27,6 +27,11 @@
 //! putting them on an interface) and it honours `ip rule from <VIP>`. Without it the lookup fails
 //! with "Network unreachable" for such a VIP.
 //!
+//! A VIP that is local to the host (an address of an interface, or a `local` route that covers
+//! it) is the opposite case: the kernel refuses the `iif lo` form with "Invalid argument", since
+//! a packet cannot arrive from the host's own address, and answers the same lookup without
+//! `iif lo`. So a lookup that fails is asked again in that form, and whichever answers is judged.
+//!
 //! The expected path is derived from the site definition: with a control-plane DPU the reply must
 //! go via the DPU end of the controller's control-plane /31, without one via the admin segment's
 //! gateway.
@@ -184,14 +189,16 @@ fn unchecked_ipv6(vips: &[(String, IpAddr)], dests: &[(String, IpNet, Option<IpA
 }
 
 /// The script one controller runs. It holds only addresses from the site definition. Each section
-/// starts with a `@@` line; errors go into the section, where they are read as the answer.
+/// starts with a `@@` line; errors go into the section, where they are read as the answer. A
+/// lookup the kernel refuses is asked again in an `@@own` section, without `iif lo`: the form that
+/// answers for a VIP that is local to the host.
 fn script(pairs: &[Pair]) -> String {
     let mut s = String::new();
     for (i, p) in pairs.iter().enumerate() {
+        let get = format!("ip -j route get {} from {}", p.probe, p.vip);
         writeln!(
             s,
-            "echo '@@get {i}'; ip -j route get {} from {} iif lo 2>&1",
-            p.probe, p.vip
+            "echo '@@get {i}'; {get} iif lo 2>&1 || {{ echo '@@own {i}'; {get} 2>&1; }}"
         )
         .ok();
     }
@@ -252,16 +259,21 @@ fn parse(text: &str) -> Facts {
         }
     }
     let mut facts = Facts::default();
-    for (head, body) in sections {
-        if let Some(i) = head
-            .strip_prefix("get ")
+    // The second answers, for the lookups asked again as the host's own address.
+    let mut own = BTreeMap::new();
+    let index = |head: &str, prefix: &str| {
+        head.strip_prefix(prefix)
             .and_then(|n| n.parse::<usize>().ok())
-        {
-            let got = match serde_json::from_str::<Vec<Route>>(body.trim()) {
-                Ok(mut routes) if !routes.is_empty() => Got::Route(routes.remove(0)),
-                _ => Got::Failed(body.trim().to_string()),
-            };
-            facts.gets.insert(i, got);
+    };
+    let got = |body: &str| match serde_json::from_str::<Vec<Route>>(body.trim()) {
+        Ok(mut routes) if !routes.is_empty() => Got::Route(routes.remove(0)),
+        _ => Got::Failed(body.trim().to_string()),
+    };
+    for (head, body) in sections {
+        if let Some(i) = index(&head, "get ") {
+            facts.gets.insert(i, got(&body));
+        } else if let Some(i) = index(&head, "own ") {
+            own.insert(i, got(&body));
         } else if head == "rules" {
             facts.rules = serde_json::from_str(body.trim()).unwrap_or_default();
         } else if head == "rpfilter" {
@@ -279,6 +291,28 @@ fn parse(text: &str) -> Facts {
                 }
             }
         }
+    }
+    // A lookup that failed takes its second answer: the route when there is one, and otherwise
+    // both errors, since the second says why a VIP that is local has no route.
+    for (i, second) in own {
+        let Some(Got::Failed(first)) = facts.gets.get(&i) else {
+            continue;
+        };
+        let merged = match second {
+            Got::Route(r) => Got::Route(r),
+            Got::Failed(second) => {
+                let line = |text: &str| text.lines().next().unwrap_or("no answer").to_string();
+                let (first, second) = (line(first), line(&second));
+                if first == second {
+                    Got::Failed(first)
+                } else {
+                    Got::Failed(format!(
+                        "{first} (asked as the host's own address: {second})"
+                    ))
+                }
+            }
+        };
+        facts.gets.insert(i, merged);
     }
     facts
 }
@@ -877,7 +911,8 @@ mod tests {
     }
 
     /// The script holds one lookup per pair, in the form that works for a VIP the host does not
-    /// hold, and nothing but addresses; no lookup is for IPv6.
+    /// hold, and nothing but addresses; no lookup is for IPv6. A lookup that fails is asked again
+    /// without `iif lo`, in a section of its own.
     #[test]
     fn the_script_asks_for_each_pair_as_a_forwarded_packet() {
         let s = script(&[
@@ -885,14 +920,69 @@ mod tests {
             pair("10.10.126.202", "10.10.72.2"),
         ]);
         assert!(
-            s.contains("echo '@@get 0'; ip -j route get 10.10.60.2 from 10.10.126.201 iif lo 2>&1"),
+            s.contains(
+                "echo '@@get 0'; ip -j route get 10.10.60.2 from 10.10.126.201 iif lo 2>&1 || \
+                 { echo '@@own 0'; ip -j route get 10.10.60.2 from 10.10.126.201 2>&1; }\n"
+            ),
             "{s}"
         );
         assert!(
-            s.contains("echo '@@get 1'; ip -j route get 10.10.72.2 from 10.10.126.202 iif lo 2>&1"),
+            s.contains(
+                "echo '@@get 1'; ip -j route get 10.10.72.2 from 10.10.126.202 iif lo 2>&1 || \
+                 { echo '@@own 1'; ip -j route get 10.10.72.2 from 10.10.126.202 2>&1; }\n"
+            ),
             "{s}"
         );
         assert!(s.contains("@@rules") && s.contains("@@rpfilter"), "{s}");
+    }
+
+    /// A VIP that is local to the host: the kernel refuses the lookup as a forwarded packet and
+    /// answers it as the host's own. The second answer is the one judged: the planned next hop
+    /// passes, another is named, and when both are refused the finding gives both errors.
+    #[test]
+    fn a_vip_local_to_the_host_is_judged_by_its_second_answer() {
+        let pairs = [
+            pair("10.10.126.201", "10.10.60.2"),
+            pair("10.10.126.201", "10.20.0.2"),
+            pair("10.10.126.201", "10.30.0.2"),
+            pair("10.10.126.201", "10.40.0.2"),
+        ];
+        let refused = "RTNETLINK answers: Invalid argument";
+        // What `ip -j route get` prints without `iif lo`: it names the user, not the interface.
+        let own = |dev: &str, gateway: &str| {
+            format!(
+                r#"[{{"dst":"10.0.0.1","from":"10.10.126.201","gateway":"{gateway}","dev":"{dev}","flags":[],"uid":1000,"cache":[]}}]"#
+            )
+        };
+        let text = [
+            format!("@@get 0\n{refused}\n@@own 0\n{}", own("ens1f0np0", DPU_END)),
+            format!(
+                "@@get 1\n{refused}\n@@own 1\n{}",
+                own("ens2f0", "10.30.0.1")
+            ),
+            format!("@@get 2\n{refused}\n@@own 2\nRTNETLINK answers: Network is unreachable"),
+            format!("@@get 3\n{refused}\n@@own 3\n{refused}"),
+            "@@rules\n[]\n@@rpfilter\n/proc/sys/net/ipv4/conf/all/rp_filter 0".to_string(),
+        ]
+        .join("\n");
+        let hop: IpAddr = DPU_END.parse().unwrap();
+        let via = "the DPU end of its control-plane /31";
+        let lines: Vec<String> = judge(&pairs, hop, false, &parse(&text))
+            .iter()
+            .map(|f| describe("sc1", &pairs, hop, via, f))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "sc1: the reply from pxe 10.10.126.201 to admin (10.20.0.2) leaves via 10.30.0.1 \
+                 on ens2f0, not via 10.10.248.88 (the DPU end of its control-plane /31)",
+                "sc1: the reply from pxe 10.10.126.201 to admin (10.30.0.2) has no route: \
+                 RTNETLINK answers: Invalid argument (asked as the host's own address: RTNETLINK \
+                 answers: Network is unreachable)",
+                "sc1: the reply from pxe 10.10.126.201 to admin (10.40.0.2) has no route: \
+                 RTNETLINK answers: Invalid argument",
+            ]
+        );
     }
 
     /// Fake `ssh` that is a controller: it prints `output` and reports success, for any command.
