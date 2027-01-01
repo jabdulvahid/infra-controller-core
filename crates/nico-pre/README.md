@@ -387,6 +387,10 @@ uplinks and host-facing port, which HBN sets to 9216.
 for every destination of the control plane, and sends each one, from the DPU's tunnel address, a
 packet of the site controller's MTU plus the 50 bytes VXLAN adds. A larger one, of the largest
 segment MTU plus 50, samples the fabric for managed hosts and only warns.
+Neither it nor `fabric.mtu.path` sends anything to the site controllers' own out-of-band
+segments, which the control plane is not to reach. Both take the host `nico-pre` runs on as a
+destination, at the address the site controller's SSH session names for it: it answers before
+any managed-host segment does.
 `fabric.clock.skew` compares the clock of each site controller and control-plane DPU with the
 clock of the host `nico-pre` runs on, or with the time server given with `--time-reference`.
 `fabric.dpu.ntp-source` says whether each control-plane DPU's time client (ntpsec, chrony or

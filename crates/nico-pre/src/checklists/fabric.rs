@@ -43,6 +43,7 @@ mod ntp;
 mod ntp_site;
 mod ntp_source;
 mod oob_address;
+mod own_host;
 mod registry_tls;
 mod return_path;
 mod route_targets;
@@ -633,10 +634,14 @@ pub(crate) const CHECKS: &[Check] = &[
         id: "fabric.underlay.mtu",
         expected: "from each control-plane DPU, every tunnel the control plane uses carries a packet of `siteControllerMtuSize` plus 50 bytes, and of the largest segment MTU plus 50 bytes",
         detail: "Reads: `network.siteControllerMtuSize`, the site controllers' addresses, \
-                 every segment's gateway and `mtu`, and `network.pathMtu`; on each control-plane DPU over `dpuSsh`, inside the \
+                 the gateway and `mtu` of the admin segment and of each `managedHostBmc` and \
+                 `hostInband` segment, and `network.pathMtu`; on each site controller over SSH \
+                 to its `hostName`, the address its session names for the host `nico-pre` runs \
+                 on; on each control-plane DPU over `dpuSsh`, inside the \
                  HBN container: for each destination of the control plane (every other site \
-                 controller, the gateway of the admin segment and of each `controlPlaneOob`, \
-                 `managedHostBmc` and `hostInband` segment, and the default route) the route in \
+                 controller, the gateway of the admin segment and of each `managedHostBmc` and \
+                 `hostInband` segment, the host `nico-pre` runs on, and the default route) the \
+                 route in \
                  the control-plane VRF (`vtysh -c 'show ip route vrf vpc_<controlPlaneVni> \
                  <address> json'`) and its tunnel endpoints, the IPv4 next hops FRR marks \
                  `onLink` (through a `vxlan` interface for an imported route, the VRF's `_l3` \
@@ -647,7 +652,10 @@ pub(crate) const CHECKS: &[Check] = &[
                  that leaves its site controller in VXLAN, which adds 50 bytes, so the fabric \
                  must carry that much more than the site controller's MTU between the two \
                  tunnel addresses. A site controller cannot send above its own MTU, which is \
-                 why `fabric.mtu.path` cannot test this; the DPU's uplinks carry 9216. A \
+                 why `fabric.mtu.path` cannot test this; the DPU's uplinks carry 9216. The \
+                 site controllers' own `controlPlaneOob` segments are not a destination, and \
+                 their `mtu` is not counted: the control plane is not to reach them \
+                 (`fabric.cp-oob.isolation`). \
                  The larger size is not a packet of the control plane: managed hosts are told \
                  the MTU of their segment and their traffic shares switches with these \
                  tunnels, so it samples the fabric for them. A switch often drops an echo that \
@@ -658,8 +666,9 @@ pub(crate) const CHECKS: &[Check] = &[
                  9050 bytes carried to 3 tunnel endpoints: 10.10.105.2 (for site controller sc2), \
                  10.10.103.10, 10.10.103.11 (for admin, the default route)`, endpoints that \
                  serve the same destinations named together, followed by what was not \
-                 measured: an endpoint that does not answer `ping`, and a destination with no \
-                 route or whose route names no tunnel endpoint.\n\
+                 measured: an endpoint that does not answer `ping`, a destination with no \
+                 route or whose route names no tunnel endpoint, and the host `nico-pre` runs on \
+                 when the site controller does not name its address.\n\
                  Warn: an endpoint answers `siteControllerMtuSize` plus 50 bytes and not the \
                  largest segment MTU plus 50 in three tries, or the DPU cannot send that size \
                  itself; a DPU none of whose tunnel endpoints answers a small packet, or none of \
@@ -682,31 +691,45 @@ pub(crate) const CHECKS: &[Check] = &[
                  destinations and the command from the site definition; the whole check over \
                  a stand-in `ssh`: tunnels that carry the sizes, a drop at each size, a DPU \
                  that cannot send, an endpoint that does not answer, a destination with no \
-                 route, one size when the two are equal.",
+                 route, a site controller whose session names no address, one size when the \
+                 two are equal.",
         run: Some(underlay_mtu::run),
     },
     Check {
         id: "fabric.mtu.path",
-        expected: "a do-not-fragment packet the size of its MTU reaches the gateway of every segment from a site controller",
-        detail: "Reads: every segment's gateway and `mtu` (admin, each `controlPlaneOob`, each \
-                 `managedHostBmc`, each `hostInband`) and `network.pathMtu`; `ping -M do -s \
+        expected: "from a site controller, a do-not-fragment packet the size of its MTU reaches the gateway of every segment the control plane reaches, and the host `nico-pre` runs on",
+        detail: "Reads: the gateway and `mtu` of the segments the control plane reaches (admin, \
+                 each `managedHostBmc`, each `hostInband`), `network.siteControllerMtuSize` and \
+                 `network.pathMtu`; `ping -M do -s \
                  <payload> -c 1` (tried up to three times before a silence counts as a drop) over \
                  SSH on the first site controller. The size is the segment's `mtu`, at most \
                  `pathMtu` and at most `siteControllerMtuSize`: a segment configured below the \
                  path MTU (the BMC and OOB segments are commonly 1500 on a 9000 fabric) is judged \
                  against its own, and a site controller cannot send above its own MTU, so \
                  nothing larger is asked of the path from it (what the fabric carries above \
-                 that is `fabric.underlay.mtu`). A site controller is in \
+                 that is `fabric.underlay.mtu`). The site controllers' own `controlPlaneOob` \
+                 segments are left out: the control plane is not to reach them \
+                 (`fabric.cp-oob.isolation`), so a gateway there that stays silent is as it \
+                 should be. The host `nico-pre` runs on is probed too, since it answers before \
+                 any managed-host segment does: at the address the site controller's SSH \
+                 session names for it, with a packet of the MTU of that host's interface which \
+                 holds the address (`ip -o addr show to <address>` run on that host), at most \
+                 `pathMtu` and `siteControllerMtuSize`. A site controller is in \
                  none of these segments, so a result is the controller's path to the gateway, not \
                  what a host in the segment can send: that is `ingest.admin-data.mtu` and its \
                  siblings (planned for v2.7).\n\
-                 Pass: the packet is answered on every segment; observed `5 segments: each carries \
-                 its MTU (1500, 9000)`, with `no more than the site controllers' own MTU of 1500 \
-                 sent` when a segment's MTU is above it.\n\
-                 Warn: a gateway that does not answer even a 128-byte probe, which says nothing \
-                 about the MTU (ICMP may be filtered there); fix: allow echo from the site \
-                 controller.\n\
-                 Fail: the packet is dropped and a smaller one passes; observed names the segment, \
+                 Pass: the packet is answered on every segment and by the host; observed `4 \
+                 segments: each carries its MTU (1500, 9000); the host nico-pre runs on \
+                 (10.10.0.5): a packet of 1500 bytes reaches it`, with `no more than the site \
+                 controllers' own MTU of 1500 sent` when a segment's MTU is above it. The host \
+                 is listed as deferred, with the reason, when the site controller's session \
+                 names no address for it or no interface of the host holds that address (the \
+                 session was translated on the way): what it can receive is then not known.\n\
+                 Warn: a gateway, or the host, that does not answer even a 128-byte probe, which \
+                 says nothing about the MTU (ICMP may be filtered there); fix: allow echo from \
+                 the site controller.\n\
+                 Fail: the packet is dropped and a smaller one passes; observed names the segment \
+                 or the host, \
                  the site controller and the largest size that passed, found from the MTU `ping` \
                  reports (probed before it is reported as passing, since a later hop can carry \
                  less) or by halving; fix: the switch or interface MTU on the path.\n\
@@ -716,7 +739,9 @@ pub(crate) const CHECKS: &[Check] = &[
                  taken from the reported MTU; a silent gateway is not measured; a lost packet at \
                  the full size or in a step is not a drop; a `ping` that cannot run is an error); \
                  `ping` output captured from a Linux host; the whole check over a stand-in `ssh` \
-                 whose link carries 9000 and then 1500 bytes.",
+                 whose link carries 9000 and then 1500 bytes; the host probed at what its \
+                 interface carries, a drop on the way to it, and a host whose address no \
+                 interface holds.",
         run: Some(mtu::run),
     },
     Check {

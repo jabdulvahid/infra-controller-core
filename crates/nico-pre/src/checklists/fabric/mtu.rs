@@ -19,6 +19,13 @@
 //! MTU reaches the segment's gateway. A controller is in none of the segments, so a result is the
 //! controller's path to the gateway; what a host in the segment can send is `ingest`'s question.
 //!
+//! The segments are those the control plane reaches: admin, each `managedHostBmc` and each
+//! `hostInband`. The site controllers' own out-of-band segments are left out: the control plane
+//! is not to reach them (`fabric.cp-oob.isolation`), so a gateway there that stays silent is as
+//! it should be. The host `nico-pre` runs on is added, at the address the site controller sees
+//! it at: it answers before any managed-host segment does. It is sent no more than its own
+//! interface carries.
+//!
 //! The probe is `ping -M do -s <payload>` run on the site controller over SSH.
 //! The size is the smallest of the segment's `mtu`, `network.pathMtu` and
 //! `network.siteControllerMtuSize`. A segment configured below the path MTU (the BMC and OOB
@@ -34,6 +41,7 @@ use std::net::IpAddr;
 
 use eyre::eyre;
 
+use super::own_host;
 use super::vantage::vantages;
 use crate::harness::{Ctx, Outcome};
 use crate::probe::{self, Runner, Target};
@@ -45,7 +53,7 @@ const SMALL: u32 = 128;
 const WAIT: &str = "2";
 
 pub(super) fn run(ctx: &Ctx) -> eyre::Result<Outcome> {
-    check(ctx.sd, &probe::shared())
+    check(ctx.sd, &probe::shared(), &Target::Local)
 }
 
 /// A segment to probe: its gateway, the size to carry, and where to probe from.
@@ -66,9 +74,11 @@ struct Vantage {
     target: Target,
 }
 
-/// The segments of the site and the vantage point each is probed from: the first site controller.
-/// A controller is not inside any of the segments, so a result is the controller's path to the
-/// gateway, not what the segment's own hosts can send.
+/// The segments the control plane reaches and the vantage point each is probed from: the first
+/// site controller. A controller is not inside any of the segments, so a result is the
+/// controller's path to the gateway, not what the segment's own hosts can send. The site
+/// controllers' own out-of-band segments are not among them: the control plane is not to reach
+/// those.
 fn segments(sd: &SiteDef) -> Vec<Segment> {
     let n = &sd.network;
     let (found, _) = vantages(sd);
@@ -87,15 +97,6 @@ fn segments(sd: &SiteDef) -> Vec<Segment> {
         vantage: vantage.clone(),
         missing: missing.clone(),
     }];
-    for (suffix, s) in n.segments.control_plane_oob_labelled() {
-        out.push(Segment {
-            name: format!("controlPlaneOob{suffix}"),
-            gateway: s.gateway,
-            mtu: size(s.mtu),
-            vantage: vantage.clone(),
-            missing: missing.clone(),
-        });
-    }
     for s in &n.segments.managed_host_bmc {
         out.push(Segment {
             name: format!("managedHostBmc {}", s.switch_name),
@@ -115,6 +116,38 @@ fn segments(sd: &SiteDef) -> Vec<Segment> {
         });
     }
     out
+}
+
+/// The host `nico-pre` runs on (`own`), as a target beside the segments: the address the site
+/// controller sees it at, and the smallest of its own interface's MTU, the site controller's and
+/// the path MTU. `Err` is why it is not measured.
+fn own_host(sd: &SiteDef, runner: &Runner, own: &Target) -> Result<Segment, String> {
+    let n = &sd.network;
+    let (found, _) = vantages(sd);
+    let v = found
+        .into_iter()
+        .next()
+        .ok_or_else(|| "no site controller is stated".to_string())?;
+    let address = own_host::seen_from(runner, &v.target)
+        .map_err(|e| format!("{} could not be asked where it sees it: {e}", v.name))?
+        .ok_or_else(|| format!("the session of {} names no address for it", v.name))?;
+    let mtu = own_host::mtu(runner, own, address).ok_or_else(|| {
+        format!(
+            "{} sees it at {address}, which no interface of this host holds, so what it can \
+             receive is not known",
+            v.name
+        )
+    })?;
+    Ok(Segment {
+        name: own_host::NAME.to_string(),
+        gateway: address,
+        mtu: mtu.min(n.path_mtu).min(n.site_controller_mtu_size),
+        vantage: Some(Vantage {
+            name: v.name,
+            target: v.target,
+        }),
+        missing: String::new(),
+    })
 }
 
 /// What one `ping` said.
@@ -264,14 +297,24 @@ fn measure(
     Ok(Measured::Largest(passes))
 }
 
-fn check(sd: &SiteDef, runner: &Runner) -> eyre::Result<Outcome> {
+fn check(sd: &SiteDef, runner: &Runner, own: &Target) -> eyre::Result<Outcome> {
     let mut passed = 0;
     let mut deferred = Vec::new();
     let mut fails = Vec::new();
     let mut warns = Vec::new();
     let mut unreached = Vec::new();
     let mut sizes = std::collections::BTreeSet::new();
-    for seg in segments(sd) {
+    let mut targets = segments(sd);
+    // The host is said beside the segments when it is not measured, after them.
+    let host_unmeasured = match own_host(sd, runner, own) {
+        Ok(host) => {
+            targets.push(host);
+            None
+        }
+        Err(why) => Some(format!("{} ({why})", own_host::NAME)),
+    };
+    let mut host_carried = String::new();
+    for seg in targets {
         let Some(v) = &seg.vantage else {
             deferred.push(format!("{} ({})", seg.name, seg.missing));
             continue;
@@ -281,6 +324,12 @@ fn check(sd: &SiteDef, runner: &Runner) -> eyre::Result<Outcome> {
         });
         match measured {
             Err(why) => unreached.push(format!("{} from {}: {why}", seg.name, v.name)),
+            Ok(Measured::Passes) if seg.name == own_host::NAME => {
+                host_carried = format!(
+                    "; {} ({}): a packet of {} bytes reaches it",
+                    seg.name, seg.gateway, seg.mtu
+                );
+            }
             Ok(Measured::Passes) => {
                 passed += 1;
                 sizes.insert(seg.mtu);
@@ -296,6 +345,7 @@ fn check(sd: &SiteDef, runner: &Runner) -> eyre::Result<Outcome> {
             )),
         }
     }
+    deferred.extend(host_unmeasured);
     let note = if deferred.is_empty() {
         String::new()
     } else {
@@ -304,7 +354,9 @@ fn check(sd: &SiteDef, runner: &Runner) -> eyre::Result<Outcome> {
     if !fails.is_empty() {
         return Ok(Outcome::Fail {
             observed: format!("{}{note}", fails.join("; ")),
-            fix: "the switch or interface MTU on the path to the gateway".to_string(),
+            fix: "the switch or interface MTU on the path from the site controller to the \
+                  address named"
+                .to_string(),
         });
     }
     if !unreached.is_empty() {
@@ -313,10 +365,9 @@ fn check(sd: &SiteDef, runner: &Runner) -> eyre::Result<Outcome> {
     if !warns.is_empty() {
         return Ok(Outcome::Warn {
             observed: format!("{}{note}", warns.join("; ")),
-            fix:
-                "check the routing and ICMP echo to the gateway from the site controller named in \
-                  the result"
-                    .to_string(),
+            fix: "check the routing and ICMP echo to the address named, from the site controller \
+                  named in the result"
+                .to_string(),
         });
     }
     if passed == 0 {
@@ -334,7 +385,6 @@ fn check(sd: &SiteDef, runner: &Runner) -> eyre::Result<Outcome> {
     let limit = sd.network.site_controller_mtu_size;
     let segments = &sd.network.segments;
     let capped = std::iter::once(segments.admin.mtu)
-        .chain(segments.control_plane_oob.iter().map(|s| s.mtu))
         .chain(segments.managed_host_bmc.iter().map(|s| s.mtu))
         .chain(segments.host_inband.iter().map(|s| s.mtu))
         .any(|mtu| mtu.min(sd.network.path_mtu) > limit);
@@ -344,7 +394,7 @@ fn check(sd: &SiteDef, runner: &Runner) -> eyre::Result<Outcome> {
         String::new()
     };
     Ok(Outcome::Pass(format!(
-        "{passed} segments: each carries its MTU ({sizes}){capped}{note}"
+        "{passed} segments: each carries its MTU ({sizes}){capped}{host_carried}{note}"
     )))
 }
 
@@ -575,8 +625,8 @@ mod tests {
         assert_eq!(got, Ok(Measured::NoBaseline));
     }
 
-    /// Each segment is probed at its own MTU, at most the path MTU, from the first site
-    /// controller.
+    /// Each segment the control plane reaches is probed at its own MTU, at most the path MTU,
+    /// from the first site controller. The site controllers' own out-of-band segment is not one.
     #[test]
     fn segments_carry_their_own_mtu_and_are_probed_from_a_site_controller() {
         let example = Example::new();
@@ -599,7 +649,6 @@ mod tests {
                 got,
                 [
                     "admin 10.10.60.1 9000 site controller sc1",
-                    "controlPlaneOob 10.10.248.62 1500 site controller sc1",
                     "managedHostBmc dc1-m01-ipmitor-01 10.10.250.1 1500 site controller sc1",
                     "managedHostBmc dc1-m02-ipmitor-01 10.10.250.129 1500 site controller sc1",
                     "hostInband rack1 10.10.72.1 9000 site controller sc1",
@@ -623,16 +672,33 @@ mod tests {
         );
         example.with_ctx(|ctx| {
             let got = segments(ctx.sd);
-            assert_eq!((got[0].mtu, got[1].mtu, got[4].mtu), (1500, 1500, 1500));
+            assert_eq!((got[0].mtu, got[1].mtu, got[3].mtu), (1500, 1500, 1500));
         });
+    }
+
+    /// The host `nico-pre` runs on, in the tests: asked through the same stand-in `ssh`.
+    fn this_host() -> Target {
+        Target::Ssh("this-host".to_string())
     }
 
     /// Fake `ssh` that is the site controller: it runs `ping` as a link carrying `limit` bytes
     /// does, answering in the iputils form, and reports success the way the remote shell does.
+    /// The host `nico-pre` runs on has an interface of 1500 bytes.
     fn site_controller(dir: &std::path::Path, limit: u32) -> Runner {
+        stand_in(dir, limit, "1500")
+    }
+
+    /// The same, with what the host `nico-pre` runs on prints for the MTU of its interface. The
+    /// site controller sees that host at 10.10.0.5.
+    fn stand_in(dir: &std::path::Path, limit: u32, own_mtu: &str) -> Runner {
         let path = dir.join("ssh");
         let body = format!(
             r#"for last; do :; done
+status=0
+case "$last" in
+*SSH_CONNECTION*) echo 10.10.0.5 ;;
+*/sys/class/net/*) echo '{own_mtu}' ;;
+*)
 size=$(printf '%s' "$last" | sed -n 's/.* -s \([0-9][0-9]*\) .*/\1/p')
 total=$((size + 28))
 if [ "$total" -gt {limit} ]; then
@@ -641,8 +707,9 @@ if [ "$total" -gt {limit} ]; then
   status=1
 else
   echo "$total bytes from 10.10.60.1: icmp_seq=1 ttl=64 time=0.1 ms"
-  status=0
 fi
+;;
+esac
 printf '\n@nico-pre-exit=%s@\n' "$status" >&2"#
         );
         probe::write_script(&path, &body);
@@ -658,11 +725,16 @@ printf '\n@nico-pre-exit=%s@\n' "$status" >&2"#
         example.with_ctx(|ctx| {
             let dir = tempfile::tempdir().unwrap();
             // A link that carries everything the segments ask for.
-            let outcome = check(ctx.sd, &site_controller(dir.path(), 9000)).unwrap();
+            let runner = site_controller(dir.path(), 9000);
+            let outcome = check(ctx.sd, &runner, &this_host()).unwrap();
             let Outcome::Pass(text) = &outcome else {
                 panic!("{outcome:?}");
             };
-            assert!(text.starts_with("5 segments: each carries its MTU (1500, 9000)"), "{text}");
+            assert_eq!(
+                text,
+                "4 segments: each carries its MTU (1500, 9000); the host nico-pre runs on \
+                 (10.10.0.5): a packet of 1500 bytes reaches it"
+            );
 
             // A link that carries 1500: the 9000-byte segments fail, each naming what passes, and
             // the 1500-byte ones do not.
@@ -677,8 +749,57 @@ printf '\n@nico-pre-exit=%s@\n' "$status" >&2"#
             );
             assert!(observed.contains("hostInband rack1"), "{observed}");
             assert!(
-                !observed.contains("controlPlaneOob from"),
+                !observed.contains("managedHostBmc"),
                 "a 1500-byte segment is not a failure: {observed}"
+            );
+        });
+    }
+
+    /// The host `nico-pre` runs on is sent no more than its own interface carries, and a drop on
+    /// the way to it fails as a segment's does. When no interface of the host holds the address
+    /// the site controller sees it at, it is named as not measured and the segments still pass.
+    #[test]
+    fn the_host_nico_pre_runs_on_is_probed_at_what_it_can_receive() {
+        let example = Example::new();
+        example.with_ctx(|ctx| {
+            let dir = tempfile::tempdir().unwrap();
+            // Its interface carries 9000, as the site controllers' do: the full size is sent.
+            let runner = stand_in(dir.path(), 9000, "9000");
+            let Outcome::Pass(text) = check(ctx.sd, &runner, &this_host()).unwrap() else {
+                panic!("not a pass")
+            };
+            assert!(
+                text.ends_with(
+                    "; the host nico-pre runs on (10.10.0.5): a packet of 9000 bytes reaches it"
+                ),
+                "{text}"
+            );
+
+            // A path that carries 1400: the host, whose interface carries 1500, is a finding
+            // beside the segments.
+            let runner = stand_in(dir.path(), 1400, "1500");
+            let Outcome::Fail { observed, .. } = check(ctx.sd, &runner, &this_host()).unwrap()
+            else {
+                panic!("not a failure")
+            };
+            assert!(
+                observed.ends_with(
+                    "the host nico-pre runs on from site controller sc1: a 1500-byte \
+                     do-not-fragment packet to 10.10.0.5 is dropped, 1400 passes"
+                ),
+                "{observed}"
+            );
+
+            // The host prints no MTU: no interface of it holds that address.
+            let runner = stand_in(dir.path(), 9000, "");
+            let Outcome::Pass(text) = check(ctx.sd, &runner, &this_host()).unwrap() else {
+                panic!("not a pass")
+            };
+            assert_eq!(
+                text,
+                "4 segments: each carries its MTU (1500, 9000); deferred: the host nico-pre \
+                 runs on (site controller sc1 sees it at 10.10.0.5, which no interface of this \
+                 host holds, so what it can receive is not known)"
             );
         });
     }
@@ -695,14 +816,16 @@ printf '\n@nico-pre-exit=%s@\n' "$status" >&2"#
         );
         example.with_ctx(|ctx| {
             let dir = tempfile::tempdir().unwrap();
-            let outcome = check(ctx.sd, &site_controller(dir.path(), 1500)).unwrap();
+            let runner = site_controller(dir.path(), 1500);
+            let outcome = check(ctx.sd, &runner, &this_host()).unwrap();
             let Outcome::Pass(text) = &outcome else {
                 panic!("{outcome:?}");
             };
             assert_eq!(
                 text,
-                "5 segments: each carries its MTU (1500), no more than the site controllers' \
-                 own MTU of 1500 sent"
+                "4 segments: each carries its MTU (1500), no more than the site controllers' \
+                 own MTU of 1500 sent; the host nico-pre runs on (10.10.0.5): a packet of 1500 \
+                 bytes reaches it"
             );
         });
     }
@@ -719,7 +842,9 @@ printf '\n@nico-pre-exit=%s@\n' "$status" >&2"#
                 "echo 'sh: ping: not found' >&2; printf '\\n@nico-pre-exit=127@\\n' >&2",
             );
             let runner = Runner::default().with_ssh_program(path);
-            let err = check(ctx.sd, &runner).unwrap_err().to_string();
+            let err = check(ctx.sd, &runner, &this_host())
+                .unwrap_err()
+                .to_string();
             assert!(err.contains("`ping` is not installed there"), "{err}");
         });
     }

@@ -20,8 +20,9 @@
 //!
 //! A control-plane DPU places its site controller's link in one VRF, the control-plane VRF, and
 //! sends everything that leaves it in VXLAN: to the other site controllers, to the managed
-//! hosts' BMC and OOB segments, to the admin segment, and to whatever the default route
-//! reaches. Each of those is a tunnel from the DPU's tunnel address to the tunnel endpoint the
+//! hosts' BMC and in-band segments, to the admin segment, to the host `nico-pre` runs on, and
+//! to whatever the default route reaches. The site controllers' own out-of-band segments are
+//! not a destination: the control plane is not to reach them (`fabric.cp-oob.isolation`). Each of those is a tunnel from the DPU's tunnel address to the tunnel endpoint the
 //! VRF's route names, and the fabric between the two has to carry the site controller's MTU
 //! plus the overhead. A site controller cannot test this: it cannot send above its own MTU. The
 //! DPU can, since its uplinks carry 9216 bytes.
@@ -47,10 +48,10 @@ use std::time::Duration;
 use eyre::eyre;
 use serde_json::Value;
 
-use super::frr;
+use super::{frr, own_host};
 use crate::derived_values;
 use crate::harness::{Ctx, Outcome};
-use crate::probe::{self, Runner};
+use crate::probe::{self, Runner, Target};
 use crate::sitedef::SiteDef;
 
 /// The bytes VXLAN adds to a packet over an IPv4 underlay: the outer IP, UDP and VXLAN headers
@@ -92,8 +93,8 @@ pub(super) fn run(ctx: &Ctx) -> eyre::Result<Outcome> {
 }
 
 /// The packet sizes: the site controller's MTU with the overhead, which the control plane
-/// needs, and the largest segment MTU (at most `pathMtu`) with the overhead, when that is
-/// larger.
+/// needs, and the largest MTU of a segment the control plane reaches (at most `pathMtu`) with
+/// the overhead, when that is larger.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Sizes {
     control: u32,
@@ -104,7 +105,6 @@ fn sizes(sd: &SiteDef) -> Sizes {
     let n = &sd.network;
     let segments = &n.segments;
     let largest = std::iter::once(segments.admin.mtu)
-        .chain(segments.control_plane_oob.iter().map(|s| s.mtu))
         .chain(segments.managed_host_bmc.iter().map(|s| s.mtu))
         .chain(segments.host_inband.iter().map(|s| s.mtu))
         .max()
@@ -127,8 +127,9 @@ struct Destination {
 }
 
 /// The destinations of the site controller `own`: every other site controller, the gateway of
-/// each segment, and the default route. IPv4 only, as the tunnel addresses are.
-fn destinations(sd: &SiteDef, own: &str) -> Vec<Destination> {
+/// each segment the control plane reaches, the host `nico-pre` runs on when the site controller
+/// names its address (`host`), and the default route. IPv4 only, as the tunnel addresses are.
+fn destinations(sd: &SiteDef, own: &str, host: Option<IpAddr>) -> Vec<Destination> {
     let mut out = Vec::new();
     let mut add = |name: String, address: IpAddr| {
         if address.is_ipv4() {
@@ -145,14 +146,14 @@ fn destinations(sd: &SiteDef, own: &str) -> Vec<Destination> {
     }
     let segments = &sd.network.segments;
     add("admin".to_string(), segments.admin.gateway);
-    for (suffix, s) in segments.control_plane_oob_labelled() {
-        add(format!("controlPlaneOob{suffix}"), s.gateway);
-    }
     for s in &segments.managed_host_bmc {
         add(format!("managedHostBmc {}", s.switch_name), s.gateway);
     }
     for s in &segments.host_inband {
         add(format!("hostInband {}", s.name), s.gateway);
+    }
+    if let Some(address) = host {
+        add(own_host::NAME.to_string(), address);
     }
     out.push(Destination {
         name: "the default route".to_string(),
@@ -498,14 +499,38 @@ fn check(
     let sizes = sizes(sd);
     let (mut findings, mut unread, mut held) = (Vec::new(), Vec::new(), Vec::new());
     for dpu in &dpus.read {
-        let label = format!("the DPU of {}", dpu.controller.host_name);
-        let wanted = destinations(sd, &dpu.controller.host_name);
+        let name = &dpu.controller.host_name;
+        let label = format!("the DPU of {name}");
+        // The DPU's site controller says where it sees the host `nico-pre` runs on. One that
+        // does not is no finding about the fabric: that destination is not measured.
+        let (host, unknown) = match own_host::seen_from(runner, &Target::Ssh(name.clone())) {
+            Ok(Some(address)) => (Some(address), None),
+            Ok(None) => (
+                None,
+                Some(format!(
+                    "the session of site controller {name} names no address"
+                )),
+            ),
+            Err(e) => (
+                None,
+                // One finding has no semicolon: the report splits a result there.
+                Some(format!(
+                    "site controller {name} could not be asked its address: {}",
+                    e.replace("; ", ", ")
+                )),
+            ),
+        };
+        let wanted = destinations(sd, name, host);
         match ask(runner, dpu, vrf, &wanted, sizes) {
             Err(e) => unread.push(format!("{label}: {e}")),
-            Ok(seen) => match judge(&label, &seen, sizes) {
-                Ok(text) => held.push(text),
-                Err(found) => findings.extend(found),
-            },
+            Ok(mut seen) => {
+                seen.untunnelled
+                    .extend(unknown.map(|why| format!("{} ({why})", own_host::NAME)));
+                match judge(&label, &seen, sizes) {
+                    Ok(text) => held.push(text),
+                    Err(found) => findings.extend(found),
+                }
+            }
         }
     }
     let note = frr::deferred_note(&dpus.deferred);
@@ -614,20 +639,35 @@ mod tests {
         );
     }
 
-    /// The destinations of a site controller are the other two, each segment's gateway and the
-    /// default route; the command sends the size as `ping` counts it and tries it three times.
+    /// The destinations of a site controller are the other two, the gateway of each segment
+    /// the control plane reaches, the host `nico-pre` runs on when its address is known, and
+    /// the default route. The site controllers' own out-of-band segment is not one. The command
+    /// sends the size as `ping` counts it and tries it three times.
     #[test]
     fn the_destinations_and_the_command_come_from_the_site_definition() {
         Example::new().with_ctx(|ctx| {
-            let names: Vec<String> = destinations(ctx.sd, "sc1")
-                .into_iter()
-                .map(|d| format!("{} {}", d.name, d.lookup))
-                .collect();
-            assert_eq!(names[0], "site controller sc2 10.10.248.91", "{names:?}");
-            assert_eq!(names[1], "site controller sc3 10.10.248.93", "{names:?}");
-            assert_eq!(names[2], "admin 10.10.60.1", "{names:?}");
-            assert_eq!(names.last().unwrap(), "the default route 0.0.0.0/0");
-            assert!(!names.iter().any(|n| n.contains("sc1")), "{names:?}");
+            let names = |host: Option<&str>| -> Vec<String> {
+                destinations(ctx.sd, "sc1", host.map(|a| a.parse().unwrap()))
+                    .into_iter()
+                    .map(|d| format!("{} {}", d.name, d.lookup))
+                    .collect()
+            };
+            assert_eq!(
+                names(Some("10.10.0.5")),
+                [
+                    "site controller sc2 10.10.248.91",
+                    "site controller sc3 10.10.248.93",
+                    "admin 10.10.60.1",
+                    "managedHostBmc dc1-m01-ipmitor-01 10.10.250.1",
+                    "managedHostBmc dc1-m02-ipmitor-01 10.10.250.129",
+                    "hostInband rack1 10.10.72.1",
+                    "the host nico-pre runs on 10.10.0.5",
+                    "the default route 0.0.0.0/0",
+                ]
+            );
+            // An address that is not known, or not IPv4, is no destination.
+            assert_eq!(names(None).len(), 7);
+            assert_eq!(names(Some("fd00::5")).len(), 7);
         });
         // With the site controllers at 1500 and a segment at 9000 two sizes are sent; with both
         // at 9000, as the example has them, one.
@@ -682,8 +722,14 @@ mod tests {
     }
 
     /// A stand-in `ssh`: each DPU prints what `by_address` gives for its address, and any other
-    /// one endpoint that carries the size.
+    /// one endpoint that carries the size. Every site controller sees the host `nico-pre` runs
+    /// on at 10.10.0.5.
     fn site(dir: &std::path::Path, by_address: &[(&str, String)]) -> Runner {
+        site_seen_at(dir, by_address, "10.10.0.5")
+    }
+
+    /// The same, with what a site controller prints for the address of its session's client.
+    fn site_seen_at(dir: &std::path::Path, by_address: &[(&str, String)], client: &str) -> Runner {
         let path = dir.join("ssh");
         let case = |pattern: &str, out: &str| {
             format!("{pattern}) cat <<'NICO_EOF'\n{out}\nNICO_EOF\n;;\n")
@@ -696,7 +742,8 @@ mod tests {
         probe::write_script(
             &path,
             &format!(
-                "case \"$*\" in\n{cases}{}esac\nprintf '\\n@nico-pre-exit=0@\\n' >&2",
+                "case \"$*\" in\n{}{cases}{}esac\nprintf '\\n@nico-pre-exit=0@\\n' >&2",
+                case("*SSH_CONNECTION*", client),
                 case("*", &healthy)
             ),
         );
@@ -742,14 +789,14 @@ mod tests {
                 sc1.starts_with(
                     "the DPU of sc1 (from 10.10.105.1): 9050 bytes carried to 2 tunnel \
                      endpoints: 10.10.105.2 (for site controller sc2), 10.10.103.10 (for \
-                     controlPlaneOob, "
+                     managedHostBmc dc1-m01-ipmitor-01, "
                 ),
                 "{sc1}"
             );
             assert!(
                 sc1.ends_with(
-                    "the default route), not measured: 10.10.105.3 (for site controller sc3) \
-                     did not answer ping, admin (no route)"
+                    "the host nico-pre runs on, the default route), not measured: 10.10.105.3 \
+                     (for site controller sc3) did not answer ping, admin (no route)"
                 ),
                 "{sc1}"
             );
@@ -826,20 +873,23 @@ mod tests {
     fn endpoints_that_serve_the_same_destinations_are_one_group() {
         Example::new().with_ctx(|ctx| {
             let dir = tempfile::tempdir().unwrap();
-            // The admin segment and the default route both go through a pair of endpoints.
+            // The admin segment and the default route both go through a pair of endpoints. A
+            // site controller whose session names no address is said, and the default route is
+            // then the seventh destination.
             let pair = route(
                 "0.0.0.0/0",
                 &[("10.10.103.10", "vxlan48"), ("10.10.103.11", "vxlan48")],
             );
+            let pings = [
+                "10.10.102.1 ok ok -",
+                "10.10.103.10 ok ok -",
+                "10.10.103.11 ok ok -",
+            ];
             let first = printed(
                 "10.10.102.1",
-                &[(2, pair.clone()), (7, pair)],
+                &[(2, pair.clone()), (7, pair.clone())],
                 "10.10.105.1",
-                &[
-                    "10.10.102.1 ok ok -",
-                    "10.10.103.10 ok ok -",
-                    "10.10.103.11 ok ok -",
-                ],
+                &pings,
             );
             let Outcome::Pass(text) = check(
                 ctx.sd,
@@ -850,6 +900,33 @@ mod tests {
             .unwrap() else {
                 panic!("not a pass")
             };
+            assert!(
+                text.contains("hostInband rack1, the host nico-pre runs on)"),
+                "{text}"
+            );
+            let unnamed = printed(
+                "10.10.102.1",
+                &[(2, pair.clone()), (6, pair)],
+                "10.10.105.1",
+                &pings,
+            );
+            let Outcome::Pass(without) = check(
+                ctx.sd,
+                true,
+                Some(VRF),
+                &site_seen_at(dir.path(), &[("10.10.248.55", unnamed)], ""),
+            )
+            .unwrap() else {
+                panic!("not a pass")
+            };
+            assert!(
+                without.split("; ").next().unwrap().ends_with(
+                    "10.10.103.10, 10.10.103.11 (for admin, the default route), not measured: \
+                     the host nico-pre runs on (the session of site controller sc1 names no \
+                     address)"
+                ),
+                "{without}"
+            );
             let sc1 = text.split("; ").next().unwrap();
             assert!(
                 sc1.starts_with(
