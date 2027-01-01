@@ -17,6 +17,7 @@
 
 //! `nico-pre-fabric`: the fabric from a site controller and its DPU, against the datacenter worksheet.
 
+mod api_name;
 mod bfb_registry;
 mod bgp_sessions;
 pub(in crate::checklists) mod bmc_gateway;
@@ -1108,6 +1109,35 @@ pub(crate) const CHECKS: &[Check] = &[
                  a stand-in `ssh` with a wrong address, an unplanned `AAAA`, a missing PTR; both \
                  families compared; the deadline.",
         run: Some(dns::run),
+    },
+    Check {
+        id: "fabric.dns.api-name",
+        expected: "the API name resolves to the API VIP on every host the command-line tools run on",
+        detail: "Reads: `site.apiHostname` and `network.serviceVips.api`; on the host `nico-pre` \
+                 runs on, and on each site controller over SSH to its `hostName`, `getent ahosts` \
+                 of the name: the host's own lookup, the one a command-line tool makes there \
+                 (`/etc/hosts`, then the resolver the host is set to use, which need not be \
+                 `network.nameServer`). `fabric.dns.resolution` asks `network.nameServer` \
+                 directly from one site controller, so it says whether the site's resolver holds \
+                 the record; this check says whether each host the tools run on gets it. The \
+                 name need not resolve outside the site. Where an answer comes from is not looked \
+                 at: an entry in a host's `/etc/hosts` makes the tools work there and passes. The \
+                 name is given to the lookup as an argument, and the lookup is ended after 20 \
+                 seconds where the host has `timeout`.\n\
+                 Pass: every host answers the API VIP and no other address; observed `4 hosts \
+                 resolve `api.site1.dc1.example.net` to 10.10.126.208: the host nico-pre runs on, \
+                 site controller sc1, ...`.\n\
+                 Fail: a host where the name does not resolve, resolves to another address or to \
+                 one beside the VIP, or where the lookup did not finish; observed names each host \
+                 and what it answered; fix: a record in the DNS that host uses, or an entry in \
+                 its `/etc/hosts`.\n\
+                 Skip: never. A host that cannot be asked (no SSH, no `getent`) is an error, not \
+                 a pass; beside a failure it is named.\n\
+                 Test: the script's output as glibc 2.36 printed it in a container (one address, \
+                 two, no such name) and the forms not captured (IPv6, a lookup that was ended, no \
+                 `getent`); the judge; the whole check over a stand-in `ssh` for the example's \
+                 three site controllers; the script run as written with a stand-in `getent`.",
+        run: Some(api_name::run),
     },
     Check {
         id: "fabric.ntp.sync",

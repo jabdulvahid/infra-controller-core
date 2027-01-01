@@ -1,0 +1,21 @@
+== getent: version (in a Debian 12 container; the names come from its /etc/hosts)
+getent (Debian GLIBC 2.36-9+deb12u14) 2.36
+
+== one address: what the script prints for a name with one IPv4 address
+status=0
+10.10.126.208   STREAM api.site1.dc1.example.net
+10.10.126.208   DGRAM
+10.10.126.208   RAW
+
+== two addresses: a name with two IPv4 addresses
+status=0
+10.10.126.99    STREAM two.site1.dc1.example.net
+10.10.126.99    DGRAM
+10.10.126.99    RAW
+10.10.126.208   STREAM
+10.10.126.208   DGRAM
+10.10.126.208   RAW
+
+== no such name: a name nothing knows; `getent` prints nothing and ends with status 2
+status=2
+

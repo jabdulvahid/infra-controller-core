@@ -396,8 +396,10 @@ clock of the host `nico-pre` runs on, or with the time server given with `--time
 `fabric.dpu.ntp-source` says whether each control-plane DPU's time client (ntpsec, chrony or
 systemd-timesyncd) follows a server, and `fabric.cp.ntp-source` says the same of each site
 controller. `fabric.cp.ntp-site` warns when the server a site controller follows is not one of
-`network.ntpServers`. With `no DPU` the FRR checks skip, since MetalLB peers with the ToRs,
-and the LLDP check reads the controller itself over its `hostName`.
+`network.ntpServers`. `fabric.dns.api-name` asks the host `nico-pre` runs on and each site
+controller to resolve `site.apiHostname` through its own lookup, as a command-line tool there
+does, and expects the API VIP. With `no DPU` the FRR checks skip, since MetalLB peers with the
+ToRs, and the LLDP check reads the controller itself over its `hostName`.
 
 ## Managed-host ingestion: what is validated
 
