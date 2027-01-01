@@ -20,7 +20,10 @@
 //!
 //! Read from FRR inside the `doca-hbn` container with `show bgp summary json` over `dpuSsh`. The
 //! DPU peers with each ToR over an unnumbered session on `p0_if` and `p1_if`, which FRR names by
-//! the interface; the ToR's ASN is `datacenterAsn` and the DPU's is the one of its `nodeId`.
+//! the interface; the DPU's ASN is the one of its `nodeId`. The DPU peers `remote-as external`,
+//! so the ToR may have any ASN but the DPU's own, and each ToR may have its own: the site
+//! definition states none. (`datacenterAsn` is the ASN of the datacenter's route targets, not of
+//! its ToRs.)
 
 use std::collections::BTreeSet;
 
@@ -40,16 +43,13 @@ pub(super) fn run(ctx: &Ctx) -> eyre::Result<Outcome> {
 }
 
 /// What is wrong with the sessions of one DPU, or what held: each uplink's peer must exist for
-/// IPv4, be Established in every family it is configured for, and, once established, carry the
-/// ASNs the layout states (a session that never came up reports no remote ASN to compare).
-fn judge(
-    summary: &Summary,
-    uplinks: &[String],
-    local: u32,
-    remote: u32,
-) -> Result<String, Vec<String>> {
+/// IPv4, be Established in every family it is configured for, and, once established, have the
+/// DPU's ASN of the layout and a ToR's ASN that is not that one (a session that never came up
+/// reports no remote ASN to compare).
+fn judge(summary: &Summary, uplinks: &[String], local: u32) -> Result<String, Vec<String>> {
     let mut problems = Vec::new();
     let mut families = BTreeSet::new();
+    let mut remotes = Vec::new();
     for name in uplinks {
         let found: Vec<_> = FAMILIES
             .iter()
@@ -73,11 +73,12 @@ fn judge(
             continue;
         }
         let (_, p) = found[0];
-        if p.remote_as != Some(remote) {
-            problems.push(format!(
-                "{name}: the ToR's ASN is {}, the site definition says {remote} (datacenterAsn)",
-                p.remote_as.map_or("unknown".to_string(), |a| a.to_string())
-            ));
+        match p.remote_as {
+            None => problems.push(format!("{name}: the ToR's ASN is unknown")),
+            Some(remote) if remote == local => problems.push(format!(
+                "{name}: the ToR's ASN is {remote}, the DPU's own: the session to a ToR is external"
+            )),
+            Some(remote) => remotes.push(format!("{remote} ({name})")),
         }
         if p.local_as != Some(local) {
             problems.push(format!(
@@ -89,9 +90,10 @@ fn judge(
     }
     if problems.is_empty() {
         Ok(format!(
-            "{} Established ({}), local {local}, remote {remote}",
+            "{} Established ({}), local {local}, remote {}",
             uplinks.join(", "),
-            families.into_iter().collect::<Vec<_>>().join(", ")
+            families.into_iter().collect::<Vec<_>>().join(", "),
+            remotes.join(", ")
         ))
     } else {
         Err(problems)
@@ -112,7 +114,6 @@ fn check(sd: &SiteDef, control_plane_dpu: bool, runner: &Runner) -> eyre::Result
             frr::deferred_note(&dpus.deferred)
         )));
     }
-    let remote = sd.network.datacenter_asn;
     let (mut fails, mut unreached, mut held) = (Vec::new(), Vec::new(), Vec::new());
     for dpu in &dpus.read {
         let sc = dpu.controller;
@@ -125,7 +126,7 @@ fn check(sd: &SiteDef, control_plane_dpu: bool, runner: &Runner) -> eyre::Result
         .and_then(|s| frr::parse_summary(s.get("summary").unwrap_or_default()));
         match summary {
             Err(e) => unreached.push(format!("the DPU of {}: {e}", sc.host_name)),
-            Ok(summary) => match judge(&summary, &frr::uplink_peers(sc), local, remote) {
+            Ok(summary) => match judge(&summary, &frr::uplink_peers(sc), local) {
                 Ok(held_text) => held.push(format!("{}: {held_text}", sc.host_name)),
                 Err(problems) => fails.push(format!("{}: {}", sc.host_name, problems.join("; "))),
             },
@@ -136,8 +137,8 @@ fn check(sd: &SiteDef, control_plane_dpu: bool, runner: &Runner) -> eyre::Result
         return Ok(Outcome::Fail {
             observed: format!("{}{note}", fails.join("; ")),
             fix: "the ToR's BGP configuration toward the DPU's ports (neighbour, remote ASN, \
-                  address families), or the ASN layout in the site definition (`datacenterAsn`, \
-                  `bgpAsnStart`, `asnLayout`)"
+                  address families), or the ASN layout in the site definition (`bgpAsnStart`, \
+                  `asnLayout`)"
                 .to_string(),
         });
     }
@@ -170,26 +171,24 @@ mod tests {
         json!({ name: { "remoteAs": 65034, "localAs": 1, "state": state } })
     }
 
-    /// Real FRR output judged: both sessions Established with the stated ASNs pass; a session
-    /// stuck in `Connect` or `Active` fails naming the state; a different ASN on either side
-    /// fails naming both; a missing peer fails.
+    /// Real FRR output judged: both sessions Established with the DPU's stated ASN pass, and the
+    /// ToR's ASN is named; a session stuck in `Connect` or `Active` fails naming the state; a DPU
+    /// with another ASN than the layout's fails naming both; a missing peer fails.
     #[test]
     fn the_sessions_of_a_dpu_are_judged_by_state_and_asn() {
         let up = summary("summary: unnumbered");
         assert_eq!(
-            judge(&up, &names(), 4244766861, 65034),
-            Ok("p0_if, p1_if Established (IPv4), local 4244766861, remote 65034".to_string())
+            judge(&up, &names(), 4244766861),
+            Ok(
+                "p0_if, p1_if Established (IPv4), local 4244766861, remote 65034 (p0_if), 65034 (p1_if)"
+                    .to_string()
+            )
         );
         let p2 = vec!["p0_if".to_string(), "p2_if".to_string()];
         let cases = [
             (
-                "a wrong remote ASN",
-                judge(&up, &names(), 4244766861, 65035),
-                "the ToR's ASN is 65034, the site definition says 65035",
-            ),
-            (
                 "a wrong local ASN",
-                judge(&up, &names(), 4244766862, 65034),
+                judge(&up, &names(), 4244766862),
                 "the DPU's ASN is 4244766861, the site definition says 4244766862",
             ),
             (
@@ -198,23 +197,17 @@ mod tests {
                     &summary("summary: a password that differs"),
                     &names(),
                     4244766861,
-                    65034,
                 ),
                 "p0_if: the session is Connect, not Established",
             ),
             (
                 "the leaf gone",
-                judge(
-                    &summary("summary: the leaf gone"),
-                    &names(),
-                    4244766861,
-                    65034,
-                ),
+                judge(&summary("summary: the leaf gone"), &names(), 4244766861),
                 "p1_if: the session is Active, not Established",
             ),
             (
                 "an uplink with no peer",
-                judge(&up, &p2, 4244766861, 65034),
+                judge(&up, &p2, 4244766861),
                 "p2_if: no IPv4 BGP session is configured",
             ),
         ];
@@ -222,6 +215,34 @@ mod tests {
             let problems = got.unwrap_err().join("; ");
             assert!(problems.contains(want), "{name}: {problems}");
         }
+    }
+
+    /// The site definition states no ASN for the ToRs and the DPU peers `remote-as external`: each
+    /// ToR may have its own ASN, and each is named; one that has the DPU's own is not external,
+    /// and one that reports none is not a pass.
+    #[test]
+    fn a_tor_may_have_any_asn_but_the_dpus_own() {
+        let peer = |remote: serde_json::Value| json!({ "remoteAs": remote, "localAs": 4244766861u32, "state": "Established" });
+        let with = |p0: serde_json::Value, p1: serde_json::Value| {
+            let s = json!({ "ipv4Unicast": { "peers": { "p0_if": peer(p0), "p1_if": peer(p1) } } });
+            judge(
+                &frr::parse_summary(&s.to_string()).unwrap(),
+                &names(),
+                4244766861,
+            )
+        };
+        assert_eq!(
+            with(json!(4200000101u32), json!(4200000102u32)),
+            Ok("p0_if, p1_if Established (IPv4), local 4244766861, remote 4200000101 (p0_if), 4200000102 (p1_if)".to_string())
+        );
+        assert_eq!(
+            with(json!(4244766861u32), json!(4200000102u32)).unwrap_err(),
+            ["p0_if: the ToR's ASN is 4244766861, the DPU's own: the session to a ToR is external"]
+        );
+        assert_eq!(
+            with(json!(4200000101u32), json!(null)).unwrap_err(),
+            ["p1_if: the ToR's ASN is unknown"]
+        );
     }
 
     /// A session that never came up reports no ASN to compare, so only its state is said; and
@@ -236,8 +257,7 @@ mod tests {
             judge(
                 &frr::parse_summary(&never.to_string()).unwrap(),
                 &p0,
-                4244766861,
-                65034
+                4244766861
             )
             .unwrap_err(),
             ["p0_if: the session is Idle, not Established"]
@@ -250,11 +270,11 @@ mod tests {
             frr::parse_summary(&s.to_string()).unwrap()
         };
         assert_eq!(
-            judge(&both("Established"), &p0, 1, 65034),
-            Ok("p0_if Established (IPv4, IPv6), local 1, remote 65034".to_string())
+            judge(&both("Established"), &p0, 1),
+            Ok("p0_if Established (IPv4, IPv6), local 1, remote 65034 (p0_if)".to_string())
         );
         assert_eq!(
-            judge(&both("Active"), &p0, 1, 65034).unwrap_err(),
+            judge(&both("Active"), &p0, 1).unwrap_err(),
             ["p0_if: the session is Active, not Established"]
         );
     }
@@ -296,9 +316,10 @@ mod tests {
             assert_eq!(
                 outcome,
                 Outcome::Pass(
-                    "sc1: p0_if, p1_if Established (IPv4), local 4244766861, remote 65034; \
-                     sc2: p0_if, p1_if Established (IPv4), local 4244766862, remote 65034; \
-                     sc3: p0_if, p1_if Established (IPv4), local 4244766863, remote 65034"
+                    "sc1: p0_if, p1_if Established (IPv4), local 4244766861, remote 65034 (p0_if), \
+                     65034 (p1_if); sc2: p0_if, p1_if Established (IPv4), local 4244766862, \
+                     remote 65034 (p0_if), 65034 (p1_if); sc3: p0_if, p1_if Established (IPv4), \
+                     local 4244766863, remote 65034 (p0_if), 65034 (p1_if)"
                         .to_string()
                 )
             );

@@ -558,19 +558,23 @@ pub(crate) const CHECKS: &[Check] = &[
     },
     Check {
         id: "fabric.bgp.sessions",
-        expected: "BGP sessions to the ToRs established with the expected ASNs",
+        expected: "BGP sessions to the ToRs established, with the DPU's ASN of the site definition",
         detail: "Reads: on each control-plane DPU over `dpuSsh`, inside the `doca-hbn` container \
                  found with `crictl`: FRR `vtysh -c 'show bgp summary json'` (the DPU's user needs \
                  `sudo` for `crictl`); the peers of the uplinks (`p0_if`, `p1_if`, or the ports \
-                 `siteControllers[].uplinks` lists, which FRR names by the interface); the ToR's \
-                 ASN (`datacenterAsn`) and the DPU's (`bgpAsnStart` plus its `nodeId`, or \
-                 `asnLayout`).\n\
+                 `siteControllers[].uplinks` lists, which FRR names by the interface); the DPU's \
+                 ASN (`bgpAsnStart` plus its `nodeId`, or `asnLayout`). The site definition \
+                 states no ASN for the ToRs: the DPU peers `remote-as external`, so a ToR may \
+                 have any ASN but the DPU's own, and each ToR may have its own (`datacenterAsn` \
+                 is the ASN of the datacenter's route targets, not of its ToRs).\n\
                  Pass: every uplink's peer has an IPv4 session, and an IPv6 one where it is \
-                 configured, Established with the stated local and remote ASNs; observed `sc1: \
-                 p0_if, p1_if Established (IPv4), local 4244766861, remote 65034`.\n\
+                 configured, Established with the DPU's stated ASN; observed names each \
+                 uplink's ToR ASN: `sc1: p0_if, p1_if Established (IPv4), local 4244766861, \
+                 remote 65034 (p0_if), 65034 (p1_if)`.\n\
                  Fail: an uplink with no IPv4 session, a session in any state but Established \
-                 (named), or an Established one with another ASN (both named); fix: the ToR's \
-                 BGP configuration toward the DPU's ports, or the ASN layout in the site \
+                 (named), an Established one where the DPU has another ASN than the stated one \
+                 (both named), or one whose ToR reports the DPU's own ASN or none; fix: the \
+                 ToR's BGP configuration toward the DPU's ports, or the ASN layout in the site \
                  definition.\n\
                  Skip: with `no DPU`, where the controllers run no FRR and MetalLB peers with the \
                  ToRs (see `platform.metallb.ready`); when no controller states `dpuSsh`. A \
