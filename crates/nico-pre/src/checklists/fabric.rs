@@ -792,23 +792,34 @@ pub(crate) const CHECKS: &[Check] = &[
                  uplink; `siteControllers[].uplinks` (port, tor, torPort) for the ports and the \
                  expected neighbours, and `p0` and `p1` for a DPU whose list is absent. The \
                  ToR is compared with the neighbour's LLDP system name (case and a domain \
-                 suffix ignored), `torPort` with its port id or port description.\n\
+                 suffix ignored), `torPort` with its port id or port description. A \
+                 control-plane DPU as its install scripts build it runs no LLDP daemon: where \
+                 `lldpcli` gives no answer (not installed, or no daemon), the ToR's own \
+                 announcement is read off the wire, one received LLDP frame per uplink: `sudo \
+                 timeout 70 tcpdump -i <port> -Q in -c 1 -xx ether proto 0x88cc`, all uplinks \
+                 at once (`-Q in` leaves out the frames the machine's own port sends; the frame \
+                 is printed as hex and decoded here: system name, port id, port description). A \
+                 switch announces itself every 30 seconds unless it is set otherwise, so on \
+                 such a machine the check takes up to 70 seconds.\n\
                  Pass: each uplink's link is up with an LLDP neighbour that is the ToR and port \
                  named; observed `sc1: p0 -> dc1-tor-01 Ethernet1/1, p1 -> dc1-tor-02 \
                  Ethernet1/1`.\n\
                  Warn: one uplink listed (no path survives its loss), or `uplinks` absent, so \
                  the neighbours were counted and not compared with the cabling plan.\n\
-                 Fail: an uplink whose link is down, that has no neighbour, or whose neighbour \
-                 is another ToR or port (both named); fix: the cabling, LLDP on the ToR port, \
-                 or the list.\n\
+                 Fail: an uplink whose link is down, that has no neighbour (with a capture: no \
+                 frame came within the wait), or whose neighbour is another ToR or port (both \
+                 named); fix: the cabling, LLDP on the ToR port, or the list.\n\
                  Skip: only when no uplink could be read; a controller whose uplinks cannot be \
                  known (no `dpuSsh`; with `no DPU` no `uplinks` list) is listed as deferred in \
-                 the others' result. A machine that cannot be read (no `lldpcli`, a refused \
-                 `sudo`, no such interface; the error carries the first line of the output) is \
-                 an error, not a pass.\n\
+                 the others' result. A machine that cannot be read (neither `lldpcli` nor \
+                 `tcpdump` answers, a refused `sudo`, no such interface; the error carries the \
+                 first line of the output, of both when they differ) is an error, not a pass.\n\
                  Test: `lldpcli` and `ip` output as lldpd 1.0.16 and iproute2 printed it with \
-                 two daemons across a veth pair (captured in a container); the judge over each \
-                 difference from the plan; the whole check over a stand-in `ssh`.",
+                 two daemons across a veth pair (captured in a container); a frame of that \
+                 lldpd as tcpdump 4.99.3 printed it, with the output of a capture that got no \
+                 frame and of one on a missing interface (captured the same way); the judge \
+                 over each difference from the plan; the whole check over a stand-in `ssh`, \
+                 with and without an LLDP daemon.",
         run: Some(lldp::run),
     },
     Check {

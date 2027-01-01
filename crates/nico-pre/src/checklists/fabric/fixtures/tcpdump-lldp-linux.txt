@@ -1,0 +1,67 @@
+== tcpdump: versions (with lldpd 1.0.16 as the sender, across a veth pair in a container)
+tcpdump version 4.99.3
+libpcap version 1.10.3 (with TPACKET_V3)
+
+== a frame: stdout of `tcpdump -i p0 -Q in -c 1 -xx ether proto 0x88cc`, the ToR dc1-tor-01 and its port Ethernet1_1
+06:29:22.854183 LLDP, length 231: dc1-tor-01
+	0x0000:  0180 c200 000e 8a63 c4f8 2517 88cc 0207
+	0x0010:  048a 63c4 f825 1704 0c05 4574 6865 726e
+	0x0020:  6574 315f 3106 0200 140a 0a64 6331 2d74
+	0x0030:  6f72 2d30 310c 7944 6562 6961 6e20 474e
+	0x0040:  552f 4c69 6e75 7820 3132 2028 626f 6f6b
+	0x0050:  776f 726d 2920 4c69 6e75 7820 362e 382e
+	0x0060:  302d 3530 2d67 656e 6572 6963 2023 3531
+	0x0070:  2d55 6275 6e74 7520 534d 5020 5052 4545
+	0x0080:  4d50 545f 4459 4e41 4d49 4320 5361 7420
+	0x0090:  4e6f 7620 2039 2031 383a 3033 3a33 3520
+	0x00a0:  5554 4320 3230 3234 2061 6172 6368 3634
+	0x00b0:  0e04 009c 0010 1018 1102 fe80 0000 0000
+	0x00c0:  0000 8863 c4ff fef8 2517 0200 0000 0200
+	0x00d0:  080b 4574 6865 726e 6574 315f 31fe 0900
+	0x00e0:  120f 0301 0000 0000 fe09 0012 0f01 0080
+	0x00f0:  0000 3600 00
+
+== a frame: stderr
+tcpdump: verbose output suppressed, use -v[v]... for full protocol decode
+listening on p0, link-type EN10MB (Ethernet), snapshot length 262144 bytes
+1 packet captured
+1 packet received by filter
+0 packets dropped by kernel
+
+== a frame: decoded by `tcpdump -v`, for the reader of this file (the check does not read this form)
+06:29:27.863892 LLDP, length 231
+	Chassis ID TLV (1), length 7
+	  Subtype MAC address (4): 8a:63:c4:f8:25:17 (oui Unknown)
+	Port ID TLV (2), length 12
+	  Subtype Interface Name (5): Ethernet1_1
+	Time to Live TLV (3), length 2: TTL 20s
+	System Name TLV (5), length 10: dc1-tor-01
+	System Description TLV (6), length 121
+	  Debian GNU/Linux 12 (bookworm) Linux 6.8.0-50-generic #51-Ubuntu SMP PREEMPT_DYNAMIC Sat Nov  9 18:03:35 UTC 2024 aarch64
+	System Capabilities TLV (7), length 4
+	  System  Capabilities [Bridge, WLAN AP, Router, Station Only] (0x009c)
+	  Enabled Capabilities [Router] (0x0010)
+	Management Address TLV (8), length 24
+	  Management Address length 17, AFI IPv6 (2): fe80::8863:c4ff:fef8:2517
+	  Interface Index Interface Numbering (2): 2
+	Port Description TLV (4), length 11: Ethernet1_1
+	Organization specific TLV (127), length 9: OUI IEEE 802.3 Private (0x00120f)
+	  Link aggregation Subtype (3)
+	    aggregation status [supported], aggregation port ID 0
+	Organization specific TLV (127), length 9: OUI IEEE 802.3 Private (0x00120f)
+	  MAC/PHY configuration/status Subtype (1)
+	    autonegotiation [none] (0x00)
+	    PMD autoneg capability [unknown] (0x8000)
+	    MAU type unknown (0x0036)
+	End TLV (0), length 0
+
+== no frame: stderr of `timeout 5 tcpdump -i p1 -Q in -c 1 -xx ether proto 0x88cc` on a port where nothing announces itself (stdout is empty, exit 124)
+tcpdump: verbose output suppressed, use -v[v]... for full protocol decode
+listening on p1, link-type EN10MB (Ethernet), snapshot length 262144 bytes
+0 packets captured
+0 packets received by filter
+0 packets dropped by kernel
+
+== no such interface: stderr of `tcpdump -i p9 -Q in -c 1 -xx ether proto 0x88cc` (exit 1)
+tcpdump: p9: No such device exists
+(No such device exists)

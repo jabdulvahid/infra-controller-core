@@ -23,6 +23,15 @@
 //! each uplink. `json0` is the form with one shape: `-f json` prints `interface` as an object
 //! when one interface has a neighbour and as a list when several do. The port names are the
 //! ones `siteControllers[].uplinks` lists, and `p0` and `p1` for a DPU whose list is absent.
+//!
+//! A control-plane DPU as its install scripts build it runs no LLDP daemon, so `lldpcli` is not
+//! there. Where `lldpcli` gives no answer the ToR's own announcement is read off the wire: one
+//! received LLDP frame per uplink, captured with `tcpdump` and printed as hex, which this module
+//! decodes (the hex form does not depend on how a `tcpdump` version words its decoding). A switch
+//! announces itself every 30 seconds unless it is set otherwise, so the capture waits
+//! [`CAPTURE_SECONDS`].
+
+use std::time::Duration;
 
 use eyre::eyre;
 use serde_json::Value;
@@ -99,23 +108,25 @@ struct Neighbour {
     port_descr: Option<String>,
 }
 
+/// The reason in what a command printed when it failed: its first line, passing over the warning
+/// `sudo` prints on a machine that cannot resolve its own hostname, and the notice `tcpdump`
+/// prints before it starts.
+fn reason(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|l| {
+            !l.is_empty()
+                && !l.starts_with("sudo: unable to resolve host")
+                && !l.starts_with("tcpdump: verbose output suppressed")
+        })
+        .unwrap_or("no output")
+        .to_string()
+}
+
 /// `lldpcli show neighbors -f json0`. An error is the first line of what was not JSON (a refused
 /// `sudo`, no `lldpcli`, no daemon).
 fn parse_neighbours(text: &str) -> Result<Vec<Neighbour>, String> {
-    let value: Value = serde_json::from_str(text.trim()).map_err(|_| {
-        // `sudo` on a machine that cannot resolve its own hostname prints a warning before it runs
-        // the command; the reason is the line after it, not the warning.
-        let reason = text
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty() && !l.starts_with("sudo: unable to resolve host"))
-            .unwrap_or("no output");
-        if reason.contains("command not found") {
-            format!("{reason} (install `lldpd` there and start it)")
-        } else {
-            reason.to_string()
-        }
-    })?;
+    let value: Value = serde_json::from_str(text.trim()).map_err(|_| reason(text))?;
     let first = |v: Option<&Value>, key: &str| -> Option<String> {
         v?.get(0)?
             .get(key)?
@@ -138,6 +149,129 @@ fn parse_neighbours(text: &str) -> Result<Vec<Neighbour>, String> {
             })
         })
         .collect())
+}
+
+/// How long a capture waits for the ToR's announcement on an uplink, in seconds.
+const CAPTURE_SECONDS: u64 = 70;
+
+/// The bytes of the frame `tcpdump -xx` printed: its hex lines (`0x0010:  048a 63c4 ...`), each
+/// word one or two bytes.
+fn frame_bytes(text: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for line in text.lines() {
+        let Some((offset, hex)) = line.trim_start().split_once(':') else {
+            continue;
+        };
+        if !offset.starts_with("0x") {
+            continue;
+        }
+        for word in hex.split_whitespace() {
+            for i in (0..word.len()).step_by(2) {
+                bytes.push(u8::from_str_radix(word.get(i..i + 2)?, 16).ok()?);
+            }
+        }
+    }
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+/// The text of a TLV's value, or nothing when it is empty.
+fn tlv_text(value: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(value);
+    let text = text.trim_matches('\0').trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// A port id as `lldpcli` prints it: a MAC address in colon form, and any other subtype (an
+/// interface name, an alias, a locally assigned name) as its text.
+fn port_id_text(value: &[u8]) -> Option<String> {
+    let (subtype, id) = value.split_first()?;
+    if *subtype == 3 && id.len() == 6 {
+        return Some(
+            id.iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(":"),
+        );
+    }
+    tlv_text(id)
+}
+
+/// The neighbour an LLDP frame announces: its system name (TLV 5), port id (TLV 2) and port
+/// description (TLV 4). Nothing when the bytes are not an LLDP frame.
+fn decode_frame(interface: &str, frame: &[u8]) -> Option<Neighbour> {
+    // The Ethernet header is two addresses and the type, after a VLAN tag when there is one.
+    let mut at = 12;
+    if frame.get(at..at + 2)? == [0x81, 0x00] {
+        at += 4;
+    }
+    if frame.get(at..at + 2)? != [0x88, 0xcc] {
+        return None;
+    }
+    at += 2;
+    let mut neighbour = Neighbour {
+        interface: interface.to_string(),
+        system: None,
+        port_id: None,
+        port_descr: None,
+    };
+    // Each TLV starts with seven bits of type and nine of length. A frame cut short ends the
+    // reading with what came before.
+    while let Some(head) = frame.get(at..at + 2) {
+        let kind = head[0] >> 1;
+        let len = (usize::from(head[0] & 1) << 8) | usize::from(head[1]);
+        let Some(value) = frame.get(at + 2..at + 2 + len) else {
+            break;
+        };
+        at += 2 + len;
+        match kind {
+            0 => break,
+            2 => neighbour.port_id = port_id_text(value),
+            4 => neighbour.port_descr = tlv_text(value),
+            5 => neighbour.system = tlv_text(value),
+            _ => {}
+        }
+    }
+    Some(neighbour)
+}
+
+/// What the capture on one uplink gave: the neighbour a frame announces, nothing when `tcpdump`
+/// listened for the whole wait and no frame came, or the reason it could not listen.
+fn parse_capture(interface: &str, out: &str, err: &str) -> Result<Option<Neighbour>, String> {
+    if let Some(bytes) = frame_bytes(out) {
+        return decode_frame(interface, &bytes)
+            .map(Some)
+            .ok_or_else(|| "the frame captured is not an LLDP frame".to_string());
+    }
+    if err.contains("listening on") {
+        return Ok(None);
+    }
+    Err(reason(err))
+}
+
+/// The neighbours when `lldpcli` gave none (`why`): those of the frames captured on the uplinks.
+/// With no capture in the output, or one that could not run, the read failed, and both reasons are
+/// said unless they are the same one (a refused `sudo`).
+fn captured(ports: &[Port], s: &Sections, why: String) -> Result<Vec<Neighbour>, String> {
+    let mut neighbours = Vec::new();
+    for p in ports {
+        let Some(out) = s.get(&format!("capture:{}", p.name)) else {
+            return Err(why);
+        };
+        let err = s
+            .get(&format!("capture-err:{}", p.name))
+            .unwrap_or_default();
+        match parse_capture(&p.name, out, err) {
+            Ok(found) => neighbours.extend(found),
+            Err(e) if e == why => return Err(why),
+            Err(e) => {
+                return Err(format!(
+                    "no LLDP daemon answered ({why}) and the capture on {} failed ({e})",
+                    p.name
+                ));
+            }
+        }
+    }
+    Ok(neighbours)
 }
 
 /// What `ip -j link show dev <port>` said of an uplink.
@@ -194,6 +328,27 @@ fn script(ports: &[Port]) -> String {
             p.name
         ));
     }
+    // With no answer from `lldpcli`, one received LLDP frame per uplink, all uplinks at once:
+    // `-Q in` leaves out the frames the machine's own port sends, `-xx` prints the frame as hex.
+    let names = ports
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    s.push_str(&format!(
+        "if [ \"$st\" != 0 ]; then\n\
+         d=$(mktemp -d)\n\
+         for p in {names}; do\n\
+         sudo timeout {CAPTURE_SECONDS} tcpdump -i \"$p\" -Q in -c 1 -xx ether proto 0x88cc >\"$d/$p.out\" 2>\"$d/$p.err\" &\n\
+         done\n\
+         wait\n\
+         for p in {names}; do\n\
+         echo \"@@nico-pre:capture:$p@@\"; cat \"$d/$p.out\"\n\
+         echo \"@@nico-pre:capture-err:$p@@\"; cat \"$d/$p.err\"\n\
+         done\n\
+         rm -rf \"$d\"\n\
+         fi\n"
+    ));
     s
 }
 
@@ -306,8 +461,15 @@ fn check(sd: &SiteDef, control_plane_dpu: bool, runner: &Runner) -> eyre::Result
             ));
             continue;
         };
-        let read = frr::read(runner, &target, &script(&ports)).and_then(|s: Sections| {
-            let neighbours = parse_neighbours(s.get("lldp").unwrap_or_default())?;
+        // A capture waits for the ToR's next announcement: the run may take that long.
+        let runner = runner.clone().with_timeout(
+            runner
+                .timeout()
+                .max(Duration::from_secs(CAPTURE_SECONDS + 30)),
+        );
+        let read = frr::read(&runner, &target, &script(&ports)).and_then(|s: Sections| {
+            let neighbours = parse_neighbours(s.get("lldp").unwrap_or_default())
+                .or_else(|why| captured(&ports, &s, why))?;
             let links = ports
                 .iter()
                 .map(|p| {
@@ -681,7 +843,7 @@ mod tests {
     }
 
     /// The reason is the line `sudo` prints about the command, not its warning about a hostname
-    /// it cannot resolve; a missing `lldpcli` says what to install.
+    /// it cannot resolve.
     #[test]
     fn the_reason_skips_the_sudo_hostname_warning() {
         assert_eq!(
@@ -690,7 +852,7 @@ mod tests {
                  sudo: lldpcli: command not found\n"
             )
             .unwrap_err(),
-            "sudo: lldpcli: command not found (install `lldpd` there and start it)"
+            "sudo: lldpcli: command not found"
         );
         assert_eq!(
             parse_neighbours(
@@ -705,6 +867,199 @@ mod tests {
             parse_neighbours("sudo: unable to resolve host dpu3: Name or service not known\n")
                 .unwrap_err(),
             "no output"
+        );
+    }
+
+    /// What tcpdump 4.99.3 printed for a frame lldpd 1.0.16 sent across a veth pair (captured in
+    /// a container): the frame as hex, its stderr, and the stderr of a capture that got no frame
+    /// and of one on an interface that is not there.
+    const CAPTURED: &str = include_str!("fixtures/tcpdump-lldp-linux.txt");
+
+    fn captured_section(heading: &str) -> String {
+        fixture_section(CAPTURED, heading)
+    }
+
+    /// A real frame is decoded to the ToR's name, port id and port description; a capture that
+    /// listened and got nothing is no neighbour; one that could not listen gives its reason; and
+    /// bytes that are not LLDP are said so.
+    #[test]
+    fn a_real_captured_frame_is_decoded() {
+        let frame = captured_section("a frame: stdout");
+        assert_eq!(
+            parse_capture("p0", &frame, &captured_section("a frame: stderr")),
+            Ok(Some(Neighbour {
+                interface: "p0".to_string(),
+                system: Some("dc1-tor-01".to_string()),
+                port_id: Some("Ethernet1_1".to_string()),
+                port_descr: Some("Ethernet1_1".to_string()),
+            }))
+        );
+        assert_eq!(
+            parse_capture("p1", "", &captured_section("no frame: stderr")),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_capture("p9", "", &captured_section("no such interface: stderr")),
+            Err("tcpdump: p9: No such device exists".to_string())
+        );
+        assert_eq!(
+            parse_capture("p0", "", "sudo: tcpdump: command not found\n"),
+            Err("sudo: tcpdump: command not found".to_string())
+        );
+        // An ARP frame where an LLDP one was asked for.
+        assert_eq!(
+            parse_capture(
+                "p0",
+                "\t0x0000:  ffff ffff ffff 0202 0202 0202 0806 0001\n",
+                ""
+            ),
+            Err("the frame captured is not an LLDP frame".to_string())
+        );
+    }
+
+    /// The fields a frame can carry in other forms: a port id that is a MAC address is printed in
+    /// colon form, a VLAN tag before the type is passed over, and a frame cut short gives what
+    /// came before the cut.
+    #[test]
+    fn a_frame_is_decoded_in_its_other_forms() {
+        let header = |tagged: bool| {
+            let mut f = vec![0x01, 0x80, 0xc2, 0x00, 0x00, 0x0e, 2, 2, 2, 2, 2, 2];
+            if tagged {
+                f.extend([0x81, 0x00, 0x00, 0x64]);
+            }
+            f.extend([0x88, 0xcc]);
+            f
+        };
+        let tlv = |kind: u8, value: &[u8]| {
+            let mut t = vec![kind << 1, value.len() as u8];
+            t.extend(value);
+            t
+        };
+        let mut frame = header(true);
+        frame.extend(tlv(2, &[3, 0x02, 0x00, 0x00, 0x00, 0x1b, 0xaa]));
+        frame.extend(tlv(5, b"dc1-tor-02"));
+        frame.extend(tlv(0, &[]));
+        let n = decode_frame("p1", &frame).unwrap();
+        assert_eq!(
+            (n.system.as_deref(), n.port_id.as_deref(), n.port_descr),
+            (Some("dc1-tor-02"), Some("02:00:00:00:1b:aa"), None)
+        );
+        // Cut in the middle of the system name: the port id before it is kept.
+        let n = decode_frame("p1", &frame[..frame.len() - 6]).unwrap();
+        assert_eq!(
+            (n.system, n.port_id.as_deref()),
+            (None, Some("02:00:00:00:1b:aa"))
+        );
+        assert_eq!(decode_frame("p1", &header(false)[..13]), None);
+    }
+
+    /// A stand-in `ssh` for a machine with no LLDP daemon: `lldpcli` is not found, the links are
+    /// up, and each uplink's capture printed `out` and `err`.
+    fn site_without_lldpd(dir: &std::path::Path, out: &str, err: &str) -> Runner {
+        let path = dir.join("ssh");
+        probe::write_script(
+            &path,
+            &format!(
+                "echo '@@nico-pre:lldp@@'\necho 'sudo: lldpcli: command not found'\n\
+                 for p in p0 p1; do echo \"@@nico-pre:link:$p@@\"; echo '{UP}'; done\n\
+                 for p in p0 p1; do\n\
+                 echo \"@@nico-pre:capture:$p@@\"\ncat <<'NICO_EOF'\n{out}\nNICO_EOF\n\
+                 echo \"@@nico-pre:capture-err:$p@@\"\ncat <<'NICO_EOF'\n{err}\nNICO_EOF\n\
+                 done\n\
+                 printf '\\n@nico-pre-exit=0@\\n' >&2"
+            ),
+        );
+        Runner::default().with_ssh_program(path)
+    }
+
+    /// The whole check on a site whose DPUs run no LLDP daemon: the frames captured are judged as
+    /// `lldpcli`'s neighbours are (a pass, and a ToR port that differs is named); a capture that
+    /// gets no frame is an uplink with no neighbour; and with no `tcpdump` either the check is an
+    /// error that gives both reasons.
+    #[test]
+    fn without_an_lldp_daemon_the_captured_frames_are_judged() {
+        let frame = captured_section("a frame: stdout");
+        let listened = captured_section("a frame: stderr");
+        // Both uplinks' captures print the one real frame: the ToR dc1-tor-01, port Ethernet1_1.
+        let example = Example::new();
+        for n in 1..=3 {
+            example.splice(
+                "site-def.yaml",
+                &format!("{{ port: p0, tor: dc1-tor-01, torPort: Ethernet1/{n} }}"),
+                "{ port: p0, tor: dc1-tor-01, torPort: Ethernet1_1 }",
+            );
+            example.splice(
+                "site-def.yaml",
+                &format!("{{ port: p1, tor: dc1-tor-02, torPort: Ethernet1/{n} }}"),
+                "{ port: p1, tor: dc1-tor-01, torPort: Ethernet1_1 }",
+            );
+        }
+        example.with_ctx(|ctx| {
+            let dir = tempfile::tempdir().unwrap();
+            let runner = site_without_lldpd(dir.path(), &frame, &listened);
+            let outcome = check(ctx.sd, true, &runner).unwrap();
+            let Outcome::Pass(text) = &outcome else {
+                panic!("{outcome:?}")
+            };
+            assert!(
+                text.starts_with(
+                    "sc1: p0 -> dc1-tor-01 Ethernet1_1, p1 -> dc1-tor-01 Ethernet1_1; sc2:"
+                ),
+                "{text}"
+            );
+
+            let quiet = captured_section("no frame: stderr");
+            let outcome = check(ctx.sd, true, &site_without_lldpd(dir.path(), "", &quiet)).unwrap();
+            let Outcome::Fail { observed, .. } = &outcome else {
+                panic!("{outcome:?}")
+            };
+            assert!(
+                observed.contains("sc1: p0: the link is up but LLDP shows no neighbour"),
+                "{observed}"
+            );
+
+            let none = "sudo: tcpdump: command not found";
+            let err = check(ctx.sd, true, &site_without_lldpd(dir.path(), "", none))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(
+                    "sc1: no LLDP daemon answered (sudo: lldpcli: command not found) and the \
+                     capture on p0 failed (sudo: tcpdump: command not found)"
+                ),
+                "{err}"
+            );
+        });
+        // The example as it is states another ToR for p1 and other ports: named from the frames.
+        let example = Example::new();
+        example.with_ctx(|ctx| {
+            let dir = tempfile::tempdir().unwrap();
+            let runner = site_without_lldpd(dir.path(), &frame, &listened);
+            let outcome = check(ctx.sd, true, &runner).unwrap();
+            let Outcome::Fail { observed, .. } = &outcome else {
+                panic!("{outcome:?}")
+            };
+            assert!(
+                observed.contains("p1: the neighbour is dc1-tor-01 Ethernet1_1, the site definition says dc1-tor-02")
+                    && observed.contains("p0: the neighbour's port is Ethernet1_1, the site definition says Ethernet1/1"),
+                "{observed}"
+            );
+        });
+    }
+
+    /// The script captures only when `lldpcli` gave no answer, on every uplink at once, received
+    /// frames only, for the wait the runner is given time for.
+    #[test]
+    fn the_script_captures_when_lldpcli_gives_no_answer() {
+        let s = script(&[port("p0", None, None), port("p1", None, None)]);
+        assert!(s.contains("if [ \"$st\" != 0 ]; then"), "{s}");
+        assert!(s.contains("for p in p0 p1; do"), "{s}");
+        assert!(
+            s.contains(
+                "sudo timeout 70 tcpdump -i \"$p\" -Q in -c 1 -xx ether proto 0x88cc \
+                 >\"$d/$p.out\" 2>\"$d/$p.err\" &"
+            ),
+            "{s}"
         );
     }
 }
