@@ -314,7 +314,7 @@ checks of one stage and reports the rest as deferred:
 
 ```bash
 nico-pre fabric --site-def site.yaml --scope dpf-installed  # the DPF registry and cluster endpoint
-nico-pre fabric --site-def site.yaml --scope core-installed # the DHCP server, its hook and the pods' nodes
+nico-pre fabric --site-def site.yaml --scope core-installed # the DHCP server, its hook, the pods' nodes, the .forge names
 nico-pre fabric --site-def site.yaml --scope all            # the whole table, the staged checks included
 ```
 
@@ -328,8 +328,8 @@ NICo manages are not in `fabric`; they are `ingest` checks (see below).
   `kubectl`. Before phase 5b nothing holds the VIP and there is no `bfb-registry`, so these two
   cannot pass; a run without a scope leaves them out and reports
   `deferred: needs --scope dpf-installed (after setup.sh phase 5b, before Core)`.
-- `core-installed` is for after `setup.sh` phase 6, with Core deployed: `fabric.dhcp.api-path`
-  and `fabric.dhcp.api-placement`. For the first, the first site controller
+- `core-installed` is for after `setup.sh` phase 6, with Core deployed: `fabric.dhcp.api-path`,
+  `fabric.dhcp.api-placement` and `fabric.dns.forge-names`. For the first, the first site controller
   sends relayed DHCPDISCOVERs to `serviceVips.dhcp` with `python3`, in two steps. First one packet
   whose vendor class is not valid UTF-8: the NICo DHCP hook rejects it at once, before it calls the
   API, and a new log line in the `nico-dhcp` pod (read with `kubectl` on a site controller) shows it
@@ -349,6 +349,13 @@ NICo manages are not in `fabric`; they are `ingest` checks (see below).
   prints the steps that put the pods on different nodes, with the real node and pod names: cordon
   the node, delete the API pod, wait for the new one, run both checks again, uncordon. It only
   reads; it never moves a pod, and the API restarts briefly when the operator follows the steps.
+
+  `fabric.dns.forge-names` asks the built-in unbound (`serviceVips.unbound`), from the first
+  site controller, for the eight `.forge` names and expects the address the site definition
+  gives each. A host's network boot needs them: iPXE fetches Scout from `carbide-pxe.forge`,
+  Scout calls `carbide-api.forge` and its loader fetches from `carbide-static-pxe.forge`. With
+  `External DNS` the check skips, since `fabric.dns.resolution` asks that resolver before the
+  installation.
 
   A run without a scope reports the checks as
   `deferred: needs --scope core-installed (after setup.sh phase 6, with Core deployed)`.

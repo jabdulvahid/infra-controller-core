@@ -28,6 +28,8 @@
 //!   `setup.sh`, so these lookups are left out);
 //! * with DPF installed, the registry host name, from the site controller.
 
+pub(super) mod forge_names;
+
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::net::IpAddr;

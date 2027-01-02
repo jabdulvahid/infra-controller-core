@@ -108,7 +108,11 @@ impl Scope {
     fn checks(self) -> &'static [&'static str] {
         match self {
             Scope::DpfInstalled => &["fabric.dpf.bfb-registry", "fabric.dpf.cluster-vip"],
-            Scope::CoreInstalled => &["fabric.dhcp.api-path", "fabric.dhcp.api-placement"],
+            Scope::CoreInstalled => &[
+                "fabric.dhcp.api-path",
+                "fabric.dhcp.api-placement",
+                "fabric.dns.forge-names",
+            ],
             Scope::All => &[],
         }
     }
@@ -1141,6 +1145,48 @@ pub(crate) const CHECKS: &[Check] = &[
         run: Some(api_name::run),
     },
     Check {
+        id: "fabric.dns.forge-names",
+        expected: "on an installed site, the built-in unbound answers every .forge name with the address the site definition gives it",
+        detail: "Reads: `network.serviceVips.unbound` as the resolver (the address the machines \
+                 take from DHCP), and `serviceVips.api`, `pxe` and `ntp`; the eight `.forge` names \
+                 `config.helm-prereqs.rules` checks the values of the built-in unbound for. One \
+                 `dig` script over SSH on the first site controller asks the unbound VIP for the \
+                 `A` and `AAAA` records of each name: the control plane's view, the script and \
+                 the reading of `fabric.dns.resolution`. A host's network boot needs the names: \
+                 iPXE fetches Scout from `carbide-pxe.forge`, Scout calls `carbide-api.forge`, and \
+                 its loader fetches the root filesystem from `carbide-static-pxe.forge` unless the \
+                 site hands out a PXE service URL, so here that name must resolve (in \
+                 `fabric.dns.resolution` its absence is a warning). `carbide-api.forge` and \
+                 `nico-api.forge` must answer the API VIP alone, `carbide-pxe.forge` and \
+                 `nico-pxe.forge` the PXE VIP alone, `unbound.forge` the unbound VIP alone. \
+                 `carbide-static-pxe.forge`, `carbide-ntp.forge` and `nico-ntp.forge` must resolve, \
+                 and an address other than the PXE VIP or the NTP VIPs is a warning: the site may \
+                 point them at servers of its own. `otel-receiver.forge`, `socks.forge` and \
+                 `mqtt.forge` are not asked: the site definition holds no address for them. \
+                 The records exist once `setup.sh` has deployed unbound with Core, so the check \
+                 needs `--scope core-installed`. What a managed host or its DPU resolves is for \
+                 the `ingest` checks.\n\
+                 Pass: every name answers as planned; observed `8 names resolve through \
+                 10.10.126.202 to their VIPs, asked from site controller sc1`.\n\
+                 Warn: a name the site may serve itself answers another address; observed \
+                 `carbide-ntp.forge: answers 192.0.2.5, the planned VIPs are ...`.\n\
+                 Fail: a name that does not resolve, or one that answers an address other than \
+                 its VIP; observed names each (`carbide-pxe.forge: answers 10.10.126.199, expected \
+                 10.10.126.197`, `carbide-static-pxe.forge: NXDOMAIN`); fix: the `localData` list \
+                 of the `unbound` block in the Core values file, then `setup.sh` again. A resolver \
+                 that answers no lookup is one finding (`the built-in unbound at 10.10.126.202 did \
+                 not answer site controller sc1`).\n\
+                 Skip: the decision `External DNS` (`fabric.dns.resolution` asks that resolver \
+                 for the names before the installation); no `serviceVips.unbound` stated; no \
+                 site controller to ask from. A site controller that cannot be reached, or has \
+                 no `dig`, is an error.\n\
+                 Test: the names against the list in `config`; the whole check over a stand-in \
+                 `ssh` for the example (as planned, a wrong VIP, a missing record, a site's own \
+                 servers, a silent resolver); the errors; the skips. The reading of `dig` output \
+                 is tested with `fabric.dns.resolution`.",
+        run: Some(dns::forge_names::run),
+    },
+    Check {
         id: "fabric.ntp.sync",
         expected: "every NTP server answers from a site controller with a synchronised stratum and an offset under a second",
         detail: "Reads: `network.ntpServers`; a short `python3` program over SSH on the first site \
@@ -1577,7 +1623,11 @@ mod tests {
         example.with_ctx(|ctx| {
             assert_eq!(
                 Scope::CoreInstalled.checks(),
-                ["fabric.dhcp.api-path", "fabric.dhcp.api-placement"]
+                [
+                    "fabric.dhcp.api-path",
+                    "fabric.dhcp.api-placement",
+                    "fabric.dns.forge-names"
+                ]
             );
             assert_eq!(Scope::staged_for("fabric.dhcp.api-path"), Some(Scope::CoreInstalled));
             assert_eq!(Scope::staged_for("fabric.dhcp.api-placement"), Some(Scope::CoreInstalled));
@@ -1596,7 +1646,11 @@ mod tests {
             let rows = with_test_scope(None, || run(ctx, &[], &skip));
             assert_eq!(
                 ids(&rows),
-                ["fabric.dhcp.api-path", "fabric.dhcp.api-placement"]
+                [
+                    "fabric.dns.forge-names",
+                    "fabric.dhcp.api-path",
+                    "fabric.dhcp.api-placement"
+                ]
             );
             for row in &rows {
                 assert_eq!(row.status, Status::Skip);
