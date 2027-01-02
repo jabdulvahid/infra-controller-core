@@ -194,9 +194,14 @@ fn check(sd: &SiteDef, runner: &Runner, own: &Target) -> eyre::Result<Outcome> {
         }
     }
     if !fails.is_empty() {
-        // The hosts that could not be asked are named beside the failures, not dropped.
+        // The hosts that could not be asked are named beside the failures, not dropped, and
+        // so are the hosts that resolve the name: a host that differs from the others (an
+        // entry in its `/etc/hosts`) is then stated, not left to be worked out.
         let mut observed = fails;
         observed.extend(unread.iter().map(|u| format!("could not look up on {u}")));
+        if !held.is_empty() {
+            observed.push(format!("resolves to {vip} on: {}", held.join(", ")));
+        }
         return Ok(Outcome::Fail {
             observed: observed.join("; "),
             fix: format!(
@@ -358,8 +363,9 @@ mod tests {
 
     /// The whole check over the example: the host `nico-pre` runs on and the three site
     /// controllers are each asked. All answering the API VIP pass, naming the hosts; a host
-    /// that does not resolve the name and one that resolves it elsewhere fail, each named; a
-    /// host that cannot be asked is an error alone and is named beside a failure.
+    /// that does not resolve the name and one that resolves it elsewhere fail, each named, and
+    /// the hosts that resolve it are named after them; a host that cannot be asked is an error
+    /// alone and is named beside a failure.
     #[test]
     fn every_host_the_tools_run_on_is_asked() {
         let example = Example::new();
@@ -396,13 +402,25 @@ mod tests {
                 "the host nico-pre runs on: `api.site1.dc1.example.net` does not resolve; site \
                  controller sc2: `api.site1.dc1.example.net` resolves to 10.10.126.99, expected \
                  10.10.126.208; could not look up on site controller sc3: `getent` is not \
-                 installed there"
+                 installed there; resolves to 10.10.126.208 on: site controller sc1"
             );
             assert!(
                 fix.starts_with(
                     "make `api.site1.dc1.example.net` resolve to the API VIP 10.10.126.208"
                 ),
                 "{fix}"
+            );
+
+            // With no host that resolves the name, none is named as resolving it.
+            let Outcome::Fail { observed, .. } =
+                check(ctx.sd, &site(dir.path(), &[], &none), &own).unwrap()
+            else {
+                panic!("not a failure")
+            };
+            assert!(
+                observed
+                    .ends_with("site controller sc3: `api.site1.dc1.example.net` does not resolve"),
+                "{observed}"
             );
 
             let unread = [("sc3", "nogetent")];

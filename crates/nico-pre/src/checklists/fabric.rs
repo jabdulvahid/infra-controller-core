@@ -1129,8 +1129,9 @@ pub(crate) const CHECKS: &[Check] = &[
                  site controller sc1, ...`.\n\
                  Fail: a host where the name does not resolve, resolves to another address or to \
                  one beside the VIP, or where the lookup did not finish; observed names each host \
-                 and what it answered; fix: a record in the DNS that host uses, or an entry in \
-                 its `/etc/hosts`.\n\
+                 and what it answered, then the hosts that resolve the name (`resolves to \
+                 10.10.126.208 on: site controller sc3`); fix: a record in the DNS that host \
+                 uses, or an entry in its `/etc/hosts`.\n\
                  Skip: never. A host that cannot be asked (no SSH, no `getent`) is an error, not \
                  a pass; beside a failure it is named.\n\
                  Test: the script's output as glibc 2.36 printed it in a container (one address, \
